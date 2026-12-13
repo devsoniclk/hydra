@@ -4,6 +4,7 @@
 
 import {
   type WalletClient,
+  type HttpTransport,
   createWalletClient,
   createPublicClient,
   http,
@@ -11,7 +12,7 @@ import {
   type Hash,
 } from "viem";
 import { base } from "viem/chains";
-import { privateKeyToAccount } from "viem/accounts";
+import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import type { PaymentPayload, SettleResult, AcceptanceProof } from "../types.js";
 
 /** USDC contract address on Base */
@@ -36,6 +37,15 @@ const EIP3009_ABI = [
   },
 ] as const;
 
+/**
+ * A wallet client that already knows which chain it settles on
+ *
+ * writeContract only accepts a call without a per-call chain when the client is
+ * bound to one, which is what makes the transaction go to Base rather than
+ * wherever the node defaults to.
+ */
+export type BaseWalletClient = WalletClient<HttpTransport, typeof base, PrivateKeyAccount>;
+
 export interface BaseSettlerOptions {
   /** EVM RPC URL */
   rpcUrl?: string;
@@ -46,7 +56,7 @@ export interface BaseSettlerOptions {
 }
 
 export class BaseSettler {
-  private walletClient: WalletClient;
+  private walletClient: BaseWalletClient;
   private publicClient: PublicClient;
   private account: ReturnType<typeof privateKeyToAccount>;
 
