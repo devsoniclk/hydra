@@ -18,6 +18,7 @@
   "keywords": ["x402", "facilitator", "payment", "failover", "crypto"],
   "license": "MIT",
   "dependencies": {
+    "@hono/node-server": "^2.1.11",
     "@solana/web3.js": "^1.95.0",
     "commander": "^12.1.0",
     "hono": "^4.6.0",
