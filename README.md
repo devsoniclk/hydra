@@ -7,15 +7,16 @@ Hydra solves this two ways. First, it's a self-hostable x402 facilitator you can
 ## Run your own facilitator
 
 ```bash
-# Docker
+git clone https://github.com/devsoniclk/hydra && cd hydra
+npm install && npm run build
+PORT=8402 RPC_URL=https://mainnet.base.org SETTLER_KEY=0xYOUR_PRIVATE_KEY npm start
+
+# or build the image yourself
+docker build -t hydra .
 docker run -p 8402:8402 \
   -e RPC_URL=https://mainnet.base.org \
   -e SETTLER_KEY=0xYOUR_PRIVATE_KEY \
-  hydra:latest
-
-# or from source
-npm install && npm run build
-PORT=8402 RPC_URL=https://mainnet.base.org SETTLER_KEY=0x... npm start
+  hydra
 ```
 
 Implements the full x402 verify + settle flow for Base/USDC (EIP-3009) and Solana. Replay protection via nonce deduplication. Receipts via `X-PAYMENT-RESPONSE` header.
