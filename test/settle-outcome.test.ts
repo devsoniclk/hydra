@@ -1,0 +1,429 @@
+import { describe, it, expect } from "vitest";
+import type { PublicClient } from "viem";
+import { BaseSettler, type BaseWalletClient } from "../facilitator/settle/base.js";
+import { SettleEndpoint } from "../facilitator/settle-endpoint.js";
+import { ReceiptGenerator } from "../facilitator/receipts.js";
+import { createApp, parseSettlerKey } from "../facilitator/server.js";
+import type {
+  PaymentPayload,
+  SettleResult,
+  SettlementStatus,
+  VerifyResult,
+} from "../facilitator/types.js";
+
+const HASH = "0x" + "ab".repeat(32);
+const PRIVATE_KEY = ("0x" + "11".repeat(32)) as `0x${string}`;
+
+const payment: PaymentPayload = {
+  x402Version: 1,
+  scheme: "exact",
+  network: "base",
+  payload: {
+    signature: "0x" + "a".repeat(130),
+    authorization: {
+      from: "0x1234567890abcdef1234567890abcdef12345678",
+      to: "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd",
+      value: "1000000",
+      validAfter: String(Math.floor(Date.now() / 1000) - 60),
+      validBefore: String(Math.floor(Date.now() / 1000) + 300),
+      nonce: "0x" + "00".repeat(31) + "01",
+    },
+  },
+};
+
+interface SettlerStubs {
+  writeContract?: () => Promise<string>;
+  waitForTransactionReceipt?: () => Promise<{ status: string; blockNumber: bigint }>;
+  getTransactionReceipt?: () => Promise<{ status: string; blockNumber: bigint }>;
+}
+
+function settlerWith(stubs: SettlerStubs): BaseSettler {
+  const walletClient = {
+    writeContract: stubs.writeContract ?? (async () => HASH),
+  } as unknown as BaseWalletClient;
+
+  const publicClient = {
+    waitForTransactionReceipt:
+      stubs.waitForTransactionReceipt ??
+      (async () => ({ status: "success", blockNumber: 42n })),
+    getTransactionReceipt:
+      stubs.getTransactionReceipt ??
+      (async () => ({ status: "success", blockNumber: 42n })),
+  } as unknown as PublicClient;
+
+  return new BaseSettler({
+    privateKey: PRIVATE_KEY,
+    walletClient,
+    publicClient,
+    receiptTimeoutMs: 25,
+  });
+}
+
+describe("BaseSettler settlement outcome", () => {
+  it("keeps the transaction hash when the receipt wait times out", async () => {
+    const settler = settlerWith({
+      waitForTransactionReceipt: async () => {
+        throw new Error("Timed out while waiting for transaction to be confirmed.");
+      },
+    });
+
+    const result = await settler.settle(payment);
+
+    expect(result.success).toBe(false);
+    expect(result.txHash).toBe(HASH);
+    expect(result.outcome).toBe("pending");
+    expect(result.mayHaveBroadcast).toBe(true);
+    expect(result.retryable).toBe(false);
+    expect(result.error).toContain(HASH);
+  });
+
+  it("keeps the hash of a transfer that reverted and marks it unretryable", async () => {
+    const settler = settlerWith({
+      waitForTransactionReceipt: async () => ({ status: "reverted", blockNumber: 9n }),
+    });
+
+    const result = await settler.settle(payment);
+
+    expect(result.success).toBe(false);
+    expect(result.txHash).toBe(HASH);
+    expect(result.outcome).toBe("reverted");
+    expect(result.retryable).toBe(false);
+  });
+
+  it("marks a submission the node rejected as safe to retry", async () => {
+    const settler = settlerWith({
+      writeContract: async () => {
+        throw new Error("insufficient funds for gas * price + value");
+      },
+    });
+
+    const result = await settler.settle(payment);
+
+    expect(result.success).toBe(false);
+    expect(result.txHash).toBeUndefined();
+    expect(result.outcome).toBe("not_broadcast");
+    expect(result.mayHaveBroadcast).toBe(false);
+    expect(result.retryable).toBe(true);
+  });
+
+  it("does not treat a submission rejected as already known as safe to retry", async () => {
+    const settler = settlerWith({
+      writeContract: async () => {
+        throw new Error("nonce too low: next nonce 42, tx nonce 41");
+      },
+    });
+
+    const result = await settler.settle(payment);
+
+    expect(result.success).toBe(false);
+    expect(result.outcome).toBe("unknown");
+    expect(result.mayHaveBroadcast).toBe(true);
+    expect(result.retryable).toBe(false);
+  });
+
+  it("does not treat a transport failure during submission as safe to retry", async () => {
+    const settler = settlerWith({
+      writeContract: async () => {
+        const error = new Error(
+          "HTTP request failed. URL: https://mainnet.base.org",
+        );
+        error.name = "HttpRequestError";
+        throw error;
+      },
+    });
+
+    const result = await settler.settle(payment);
+
+    expect(result.success).toBe(false);
+    expect(result.outcome).toBe("unknown");
+    expect(result.mayHaveBroadcast).toBe(true);
+    expect(result.retryable).toBe(false);
+  });
+
+  it("reports a confirmed transfer with its hash, block number and proof", async () => {
+    const settler = settlerWith({});
+
+    const result = await settler.settle(payment);
+
+    expect(result.success).toBe(true);
+    expect(result.txHash).toBe(HASH);
+    expect(result.blockNumber).toBe(42n);
+    expect(result.outcome).toBe("settled");
+    expect(result.proof?.transaction).toBe(HASH);
+    expect(result.proof?.amount).toBe("1000000");
+  });
+
+  it("finds a hash this settler broadcast once its receipt exists", async () => {
+    const settler = settlerWith({
+      getTransactionReceipt: async () => ({ status: "success", blockNumber: 77n }),
+    });
+
+    const status = await settler.checkSettlement(HASH);
+
+    expect(status.outcome).toBe("settled");
+    expect(status.blockNumber).toBe(77n);
+  });
+});
+
+interface EndpointStubs {
+  verify?: (payload: PaymentPayload) => Promise<VerifyResult>;
+  settle?: (payload: PaymentPayload) => Promise<SettleResult>;
+  checkSettlement?: (
+    network: string,
+    txHash: string,
+  ) => Promise<SettlementStatus | undefined>;
+}
+
+function endpointWith(stubs: EndpointStubs) {
+  const calls = { settle: 0, verify: 0 };
+  const marked: string[] = [];
+
+  const settleModule = {
+    async settle(payload: PaymentPayload): Promise<SettleResult> {
+      calls.settle++;
+      if (stubs.settle) return stubs.settle(payload);
+      return { success: true, txHash: "0xabc", blockNumber: 7n, outcome: "settled" };
+    },
+    checkSettlement: stubs.checkSettlement,
+  };
+
+  const verifyModule = {
+    async verifyPayment(payload: PaymentPayload): Promise<VerifyResult> {
+      calls.verify++;
+      if (stubs.verify) return stubs.verify(payload);
+      return { valid: true };
+    },
+  };
+
+  const endpoint = new SettleEndpoint({
+    verifyModule,
+    settleModule,
+    receiptGenerator: new ReceiptGenerator(),
+    replayGuard: { markNonceUsed: (nonce: string) => marked.push(nonce) },
+  });
+
+  return { endpoint, calls, verifyModule, marked };
+}
+
+const pendingResult: SettleResult = {
+  success: false,
+  txHash: "0xdeadbeef",
+  error: "base_settlement_pending: 0xdeadbeef was broadcast but confirmation was not observed",
+  outcome: "pending",
+  mayHaveBroadcast: true,
+  retryable: false,
+};
+
+describe("SettleEndpoint", () => {
+  it("answers 202 with the hash for a transfer that is not confirmed yet", async () => {
+    const { endpoint } = endpointWith({ settle: async () => pendingResult });
+
+    const response = await endpoint.handle({ paymentPayload: payment });
+
+    expect(response.status).toBe(202);
+    expect(response.body.txHash).toBe("0xdeadbeef");
+    expect(response.body.outcome).toBe("pending");
+    expect(response.body.success).toBe(false);
+    expect(response.header).toBeUndefined();
+  });
+
+  it("does not settle the same authorization twice", async () => {
+    const { endpoint, calls } = endpointWith({ settle: async () => pendingResult });
+
+    const first = await endpoint.handle({ paymentPayload: payment });
+    const second = await endpoint.handle({ paymentPayload: payment });
+
+    expect(calls.settle).toBe(1);
+    expect(first.status).toBe(202);
+    expect(second.status).toBe(202);
+    expect(second.body.txHash).toBe(first.body.txHash);
+  });
+
+  it("re-checks a pending transfer and reports it settled once it lands", async () => {
+    const { endpoint, calls } = endpointWith({
+      settle: async () => pendingResult,
+      checkSettlement: async () => ({ outcome: "settled", blockNumber: 91n }),
+    });
+
+    const first = await endpoint.handle({ paymentPayload: payment });
+    const second = await endpoint.handle({ paymentPayload: payment });
+
+    expect(first.status).toBe(202);
+    expect(calls.settle).toBe(1);
+    expect(second.status).toBe(200);
+    expect(second.body.success).toBe(true);
+    expect(second.body.txHash).toBe("0xdeadbeef");
+    expect(second.body.blockNumber).toBe("91");
+    expect(second.header).toBeTruthy();
+  });
+
+  it("puts the block number on the wire as a string, not a bigint", async () => {
+    const { endpoint } = endpointWith({
+      settle: async () => ({
+        success: true,
+        txHash: "0xfeed",
+        blockNumber: 11n,
+        proof: {
+          transaction: "0xfeed",
+          network: "base",
+          payer: payment.payload.authorization.from,
+          payee: payment.payload.authorization.to,
+          amount: "1000000",
+          timestamp: 1700000000,
+        },
+        outcome: "settled",
+      }),
+    });
+
+    const response = await endpoint.handle({ paymentPayload: payment });
+
+    expect(response.status).toBe(200);
+    expect(response.body.blockNumber).toBe("11");
+    expect(() => JSON.stringify(response.body)).not.toThrow();
+  });
+
+  it("marks the nonce spent once a transfer may have been broadcast", async () => {
+    const pending = endpointWith({ settle: async () => pendingResult });
+    await pending.endpoint.handle({ paymentPayload: payment });
+    expect(pending.marked).toEqual([payment.payload.authorization.nonce]);
+
+    const failed = endpointWith({
+      settle: async () => ({
+        success: false,
+        error: "base_settlement_error: insufficient funds for gas",
+        outcome: "not_broadcast",
+        mayHaveBroadcast: false,
+        retryable: true,
+      }),
+    });
+    await failed.endpoint.handle({ paymentPayload: payment });
+    expect(failed.marked).toEqual([]);
+  });
+
+  it("does not answer a different payment that reuses the nonce", async () => {
+    let verifyCalls = 0;
+    const { endpoint, calls } = endpointWith({
+      settle: async () => pendingResult,
+      verify: async () => {
+        verifyCalls++;
+        return verifyCalls === 1
+          ? { valid: true }
+          : { valid: false, reason: "nonce_already_used" };
+      },
+    });
+
+    const first = await endpoint.handle({ paymentPayload: payment });
+    expect(first.status).toBe(202);
+
+    const conflicting: PaymentPayload = {
+      ...payment,
+      payload: {
+        ...payment.payload,
+        authorization: {
+          ...payment.payload.authorization,
+          to: "0x9999999999999999999999999999999999999999",
+        },
+      },
+    };
+
+    const second = await endpoint.handle({ paymentPayload: conflicting });
+
+    expect(second.status).toBe(402);
+    expect(calls.settle).toBe(1);
+  });
+
+  it("rejects a payload that fails verification without settling it", async () => {
+    const { endpoint, calls } = endpointWith({
+      verify: async () => ({ valid: false, reason: "nonce_already_used" }),
+    });
+
+    const response = await endpoint.handle({ paymentPayload: payment });
+
+    expect(response.status).toBe(402);
+    expect(response.body.error).toContain("verification_failed");
+    expect(calls.settle).toBe(0);
+  });
+
+  it("keeps a pre-broadcast failure a 500 and says it is retryable", async () => {
+    const { endpoint } = endpointWith({
+      settle: async () => ({
+        success: false,
+        error: "base_settler_not_configured",
+        outcome: "not_broadcast",
+        retryable: true,
+      }),
+    });
+
+    const response = await endpoint.handle({ paymentPayload: payment });
+
+    expect(response.status).toBe(500);
+    expect(response.body.retryable).toBe(true);
+  });
+
+  it("answers 400 when the request has no payment payload", async () => {
+    const { endpoint, calls } = endpointWith({});
+
+    const response = await endpoint.handle({});
+
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe("missing_payment_payload");
+    expect(calls.verify).toBe(0);
+  });
+});
+
+describe("SETTLER_KEY", () => {
+  it("accepts an empty key and a 32-byte hex key", () => {
+    expect(parseSettlerKey("")).toBe("");
+    const key = "0x" + "11".repeat(32);
+    expect(parseSettlerKey(key)).toBe(key);
+  });
+
+  it("rejects a placeholder instead of crashing inside viem", () => {
+    expect(() => parseSettlerKey("0x...")).toThrow(/32-byte hex private key/);
+  });
+});
+
+describe("POST /settle", () => {
+  it("answers 200 with a receipt header and a JSON-safe block number", async () => {
+    const { endpoint, verifyModule } = endpointWith({
+      settle: async () => ({
+        success: true,
+        txHash: "0xfeed",
+        blockNumber: 11n,
+        proof: {
+          transaction: "0xfeed",
+          network: "base",
+          payer: payment.payload.authorization.from,
+          payee: payment.payload.authorization.to,
+          amount: "1000000",
+          timestamp: 1700000000,
+        },
+        outcome: "settled",
+      }),
+    });
+
+    const app = createApp({
+      verifyModule,
+      settleEndpoint: endpoint,
+      receiptGenerator: new ReceiptGenerator(),
+    });
+
+    const response = await app.fetch(
+      new Request("http://hydra.test/settle", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paymentPayload: payment }),
+      }),
+    );
+
+    expect(response.status).toBe(200);
+
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body.txHash).toBe("0xfeed");
+    expect(body.blockNumber).toBe("11");
+
+    const header = response.headers.get("X-PAYMENT-RESPONSE");
+    expect(header).toBeTruthy();
+    expect(new ReceiptGenerator().decodeHeader(header!).transaction).toBe("0xfeed");
+  });
+});

@@ -135,9 +135,9 @@ export class VerifyModule {
         return { valid: false, reason: "invalid_signature_format" };
       }
 
-      // Mark nonce as used
-      this.replayGuard.markNonceUsed(nonce);
-
+      // The nonce is marked when settlement is attempted, not here: a verify
+      // that burned it would make an ordinary verify-then-settle flow, or a
+      // retry after a pre-broadcast failure, impossible.
       return { valid: true };
     } catch (error) {
       const message = error instanceof Error ? error.message : "unknown_error";
@@ -157,9 +157,6 @@ export class VerifyModule {
       if (!signature || signature.length < 64) {
         return { valid: false, reason: "invalid_solana_signature" };
       }
-
-      // Mark nonce as used
-      this.replayGuard.markNonceUsed(authorization.nonce);
 
       return { valid: true };
     } catch (error) {

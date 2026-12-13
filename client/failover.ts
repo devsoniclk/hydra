@@ -3,6 +3,12 @@
  *
  * Wraps multiple facilitator endpoints and automatically routes
  * around failures using circuit breaker pattern.
+ *
+ * Settlement is the one call where a failure is not necessarily safe to retry.
+ * A facilitator that broadcast the transfer and then lost track of it has
+ * already moved the payer's money, so the client only moves on when the
+ * facilitator says nothing was broadcast, and it always hands the caller the
+ * transaction hash when one exists.
  */
 
 import { EventEmitter } from "events";
@@ -23,14 +29,34 @@ interface FacilitatorState {
   circuitOpenUntil: number;
 }
 
+interface SettleRecord {
+  result: SettleResult;
+  expiresAt: number;
+}
+
+/** How long a settled or pending result is remembered per authorization */
+const SETTLE_RECORD_TTL_MS = 3_600_000;
+
+/** Errors that mean the request never reached the facilitator */
+const CONNECT_FAILURES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+
 export class FailoverClient extends EventEmitter {
   private facilitators: Map<string, FacilitatorState> = new Map();
   private healthcheckMs: number;
   private circuitBreakerDurationMs: number;
   private maxRetries: number;
   private timeout: number;
+  private settleTimeout: number;
   private healthTimer: ReturnType<typeof setInterval> | null = null;
   private currentIndex = 0;
+  private settleRecords: Map<string, SettleRecord> = new Map();
 
   constructor(config: FailoverConfig) {
     super();
@@ -39,6 +65,7 @@ export class FailoverClient extends EventEmitter {
     this.circuitBreakerDurationMs = config.circuitBreakerDurationMs ?? 60_000;
     this.maxRetries = config.maxRetries ?? 3;
     this.timeout = config.timeout ?? 10_000;
+    this.settleTimeout = config.settleTimeout ?? 60_000;
 
     // Initialize facilitator states
     for (const url of config.facilitators) {
@@ -79,10 +106,34 @@ export class FailoverClient extends EventEmitter {
   }
 
   /**
+   * Name the facilitator the rotation would pick next, without consuming it
+   */
+  private peekNextFacilitatorUrl(): string {
+    const healthy = this.getHealthyFacilitators();
+    if (healthy.length === 0) return "none";
+    return healthy[this.currentIndex % healthy.length];
+  }
+
+  /**
    * Settle a payment with failover
+   *
+   * Fails over only when the facilitator reports that nothing was broadcast.
+   * A transfer that may already be on chain is returned to the caller with its
+   * hash instead of being posted to another facilitator.
    */
   async settle(payload: PaymentPayload): Promise<SettleResult> {
+    const key = authorizationKey(payload);
+    const known = key ? this.lookupSettle(key) : undefined;
+
+    if (known) {
+      // An exact retry of a payment that already settled or is pending. Sending
+      // it again cannot produce a second charge, but it can hide the first
+      // transfer, so the first result stands.
+      return known;
+    }
+
     const errors: string[] = [];
+    const tried = new Set<string>();
     const maxAttempts = Math.min(this.maxRetries, this.facilitators.size);
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -95,31 +146,66 @@ export class FailoverClient extends EventEmitter {
         };
       }
 
+      if (tried.has(facilitator.url)) continue;
+      tried.add(facilitator.url);
+
       try {
-        const result = await this.settleWithFacilitator(facilitator.url, payload);
+        const { status, result } = await this.settleWithFacilitator(
+          facilitator.url,
+          payload,
+        );
 
         if (result.success) {
-          // Reset failures on success
           this.markSuccess(facilitator.url);
+          this.rememberSettle(key, result);
           return result;
         }
 
-        // Non-network failure, return immediately
-        this.markFailure(facilitator.url, result.error ?? "settle_failed");
-        errors.push(`${facilitator.url}: ${result.error}`);
+        const reason = result.error ?? `settle_failed (HTTP ${status})`;
+        errors.push(`${facilitator.url}: ${reason}`);
+        this.markFailure(facilitator.url, reason);
 
-        // If this was a validation error (not infra), don't retry
+        // A rejected payload is the payer's problem, not the facilitator's:
+        // sending it somewhere else would be rejected the same way.
         if (result.error?.includes("verification_failed")) {
           return result;
         }
+
+        if (mayHaveBroadcast(result, status)) {
+          // Say so on the result the caller receives, even when the facilitator
+          // itself did not: a failure with no outcome is still a failure that
+          // may have moved money.
+          const unconfirmed: SettleResult = {
+            ...result,
+            outcome: result.outcome ?? "unknown",
+            mayHaveBroadcast: true,
+            retryable: false,
+          };
+          this.rememberSettle(key, unconfirmed);
+          return unconfirmed;
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : "network_error";
-        this.markFailure(facilitator.url, message);
         errors.push(`${facilitator.url}: ${message}`);
+        this.markFailure(facilitator.url, message);
+
+        if (!isConnectFailure(error)) {
+          // The request went out and no answer came back. The transfer may have
+          // been broadcast, and there is no hash to prove otherwise.
+          const result: SettleResult = {
+            success: false,
+            error: `settle_indeterminate: ${facilitator.url} gave no answer within ${this.settleTimeout}ms: ${message}`,
+            outcome: "unknown",
+            mayHaveBroadcast: true,
+            retryable: false,
+          };
+          this.rememberSettle(key, result);
+          return result;
+        }
 
         this.emit("failover", {
           from: facilitator.url,
-          to: this.getNextFacilitator()?.url ?? "none",
+          to: this.peekNextFacilitatorUrl(),
           error: message,
         });
       }
@@ -135,6 +221,7 @@ export class FailoverClient extends EventEmitter {
    * Verify a payment with failover
    */
   async verify(payload: PaymentPayload): Promise<VerifyResult> {
+    const tried = new Set<string>();
     const maxAttempts = Math.min(this.maxRetries, this.facilitators.size);
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -143,6 +230,9 @@ export class FailoverClient extends EventEmitter {
       if (!facilitator) {
         return { valid: false, reason: "all_facilitators_unavailable" };
       }
+
+      if (tried.has(facilitator.url)) continue;
+      tried.add(facilitator.url);
 
       try {
         const result = await this.verifyWithFacilitator(facilitator.url, payload);
@@ -154,7 +244,7 @@ export class FailoverClient extends EventEmitter {
 
         this.emit("failover", {
           from: facilitator.url,
-          to: this.getNextFacilitator()?.url ?? "none",
+          to: this.peekNextFacilitatorUrl(),
           error: message,
         });
       }
@@ -169,9 +259,9 @@ export class FailoverClient extends EventEmitter {
   private async settleWithFacilitator(
     facilitatorUrl: string,
     payload: PaymentPayload,
-  ): Promise<SettleResult> {
+  ): Promise<{ status: number; result: SettleResult }> {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
+    const timeoutId = setTimeout(() => controller.abort(), this.settleTimeout);
 
     try {
       const response = await fetch(`${facilitatorUrl}/settle`, {
@@ -181,8 +271,20 @@ export class FailoverClient extends EventEmitter {
         signal: controller.signal,
       });
 
-      const data = (await response.json()) as SettleResult;
-      return data;
+      const raw = await response.text();
+      let result: SettleResult;
+      try {
+        result = fromWire(JSON.parse(raw));
+      } catch {
+        // A body we cannot read says nothing about whether the transfer was
+        // broadcast, so it is reported as a failure with no outcome.
+        result = {
+          success: false,
+          error: `invalid_response: HTTP ${response.status} ${raw.slice(0, 200)}`,
+        };
+      }
+
+      return { status: response.status, result };
     } finally {
       clearTimeout(timeoutId);
     }
@@ -214,6 +316,41 @@ export class FailoverClient extends EventEmitter {
   }
 
   /**
+   * Remember a result the caller must not have re-sent
+   *
+   * A result counts even without a hash: an unknown outcome that may have
+   * broadcast is exactly what a later call must not post again.
+   */
+  private rememberSettle(key: string | undefined, result: SettleResult): void {
+    if (!key || !mustNotResend(result)) return;
+
+    const now = Date.now();
+    for (const [nonce, record] of this.settleRecords) {
+      if (record.expiresAt <= now) this.settleRecords.delete(nonce);
+    }
+
+    this.settleRecords.set(key, {
+      result,
+      expiresAt: now + SETTLE_RECORD_TTL_MS,
+    });
+  }
+
+  /**
+   * Look up a remembered result for this authorization
+   */
+  private lookupSettle(key: string): SettleResult | undefined {
+    const record = this.settleRecords.get(key);
+    if (!record) return undefined;
+
+    if (record.expiresAt <= Date.now()) {
+      this.settleRecords.delete(key);
+      return undefined;
+    }
+
+    return record.result;
+  }
+
+  /**
    * Mark a facilitator as failed, potentially opening circuit breaker
    */
   private markFailure(url: string, error: string): void {
@@ -230,7 +367,7 @@ export class FailoverClient extends EventEmitter {
 
       this.emit("failover", {
         from: url,
-        to: this.getNextFacilitator()?.url ?? "none",
+        to: this.peekNextFacilitatorUrl(),
         error,
       });
     }
@@ -311,6 +448,102 @@ export class FailoverClient extends EventEmitter {
       clearInterval(this.healthTimer);
       this.healthTimer = null;
     }
+    this.settleRecords.clear();
     this.removeAllListeners();
   }
+}
+
+/**
+ * Identify the authorization a settle request pays with
+ */
+function authorizationKey(payload: PaymentPayload): string | undefined {
+  const auth = payload.payload?.authorization;
+  if (!auth?.nonce || !auth.from) return undefined;
+  return `${payload.network}:${auth.from.toLowerCase()}:${auth.nonce.toLowerCase()}`;
+}
+
+/**
+ * Read a settle body off the wire
+ *
+ * The facilitator sends the block number as a decimal string, because a bigint
+ * cannot be serialized, so it is converted back to the type callers are
+ * promised.
+ */
+function fromWire(data: unknown): SettleResult {
+  const result = data as SettleResult;
+  const blockNumber = (data as { blockNumber?: unknown } | null)?.blockNumber;
+
+  if (typeof blockNumber === "string" || typeof blockNumber === "number") {
+    try {
+      result.blockNumber = BigInt(blockNumber);
+    } catch {
+      delete result.blockNumber;
+    }
+  }
+
+  return result;
+}
+
+/**
+ * True when a result must not be posted again, hash or no hash
+ */
+function mustNotResend(result: SettleResult): boolean {
+  if (result.success) return true;
+  if (typeof result.retryable === "boolean") return !result.retryable;
+  if (result.outcome) return result.outcome !== "not_broadcast";
+  return result.mayHaveBroadcast === true;
+}
+
+/**
+ * Decide whether a failed settle may have moved money on chain
+ *
+ * An explicit answer from the facilitator wins. Without one, a 5xx or an
+ * accepted-but-unconfirmed answer may hide a broadcast, while a 4xx is a
+ * refusal that never touched the chain.
+ */
+function mayHaveBroadcast(result: SettleResult, httpStatus: number): boolean {
+  if (typeof result.retryable === "boolean") return !result.retryable;
+  if (result.outcome) return result.outcome !== "not_broadcast";
+  if (typeof result.mayHaveBroadcast === "boolean") return result.mayHaveBroadcast;
+  return httpStatus >= 500 || httpStatus === 202;
+}
+
+/**
+ * True when the request never reached the facilitator, so retrying is safe
+ */
+function isConnectFailure(error: unknown): boolean {
+  const codes: string[] = [];
+  const messages: string[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+
+    const candidate = current as {
+      code?: unknown;
+      message?: unknown;
+      errors?: unknown;
+    };
+
+    if (typeof candidate.code === "string") codes.push(candidate.code);
+    if (typeof candidate.message === "string") messages.push(candidate.message);
+
+    if (Array.isArray(candidate.errors)) {
+      for (const nested of candidate.errors) {
+        const code = (nested as { code?: unknown } | null)?.code;
+        const message = (nested as { message?: unknown } | null)?.message;
+        if (typeof code === "string") codes.push(code);
+        if (typeof message === "string") messages.push(message);
+      }
+    }
+
+    current = (candidate as { cause?: unknown }).cause;
+  }
+
+  if (codes.some((code) => CONNECT_FAILURES.has(code))) return true;
+
+  // A URL fetch refuses to dial at all, such as a blocked port, never reached
+  // the facilitator either.
+  return messages.some((message) => /bad port/i.test(message));
 }
