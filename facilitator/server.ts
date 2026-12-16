@@ -4,6 +4,7 @@
  * Hono-based HTTP server implementing the x402 verify/settle API.
  */
 
+import { pathToFileURL } from "node:url";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { logger } from "hono/logger";
@@ -226,7 +227,10 @@ export { app };
 export default server;
 
 // Run if executed directly
-const isMainModule = import.meta.url === `file://${process.argv[1]}`;
+// Compared as URLs, so a path with spaces or other escaped characters still
+// matches. A plain "file://" + path comparison never did for those.
+const isMainModule =
+  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMainModule) {
   const { serve } = await import("@hono/node-server");
   serve(server, (info) => {
