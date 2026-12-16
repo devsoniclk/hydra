@@ -4,7 +4,14 @@
  * Validates x402 payment payloads before settlement.
  */
 
-import { type PublicClient, createPublicClient, http, formatUnits, parseAbi } from "viem";
+import {
+  type PublicClient,
+  createPublicClient,
+  http,
+  formatUnits,
+  isAddress,
+  parseAbi,
+} from "viem";
 import { base } from "viem/chains";
 import type { PaymentPayload, VerifyResult } from "./types.js";
 import { ReplayGuard } from "./replay-guard.js";
@@ -16,13 +23,45 @@ const USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" as const;
 const EIP3009_ABI = parseAbi([
   "function balanceOf(address account) view returns (uint256)",
   "function transferWithAuthorization(address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, bytes signature)",
+  "function authorizationState(address authorizer, bytes32 nonce) view returns (bool)",
 ]);
+
+/**
+ * EIP-712 domain USDC on Base signs TransferWithAuthorization under. A
+ * signature made for any other token, chain or contract does not verify.
+ */
+const USDC_BASE_DOMAIN = {
+  name: "USD Coin",
+  version: "2",
+  chainId: base.id,
+  verifyingContract: USDC_BASE,
+} as const;
+
+/** EIP-3009 TransferWithAuthorization typed data */
+const TRANSFER_WITH_AUTHORIZATION_TYPES = {
+  TransferWithAuthorization: [
+    { name: "from", type: "address" },
+    { name: "to", type: "address" },
+    { name: "value", type: "uint256" },
+    { name: "validAfter", type: "uint256" },
+    { name: "validBefore", type: "uint256" },
+    { name: "nonce", type: "bytes32" },
+  ],
+} as const;
+
+/** A uint256 written as a plain decimal string */
+const DECIMAL_UINT = /^\d{1,78}$/;
+
+/** A bytes32 written as 0x-prefixed hex */
+const BYTES32 = /^0x[0-9a-fA-F]{64}$/;
 
 export interface VerifyModuleOptions {
   /** EVM RPC URL */
   rpcUrl?: string;
   /** Replay guard instance */
   replayGuard?: ReplayGuard;
+  /** Injected public client, for tests */
+  client?: PublicClient;
 }
 
 export class VerifyModule {
@@ -30,10 +69,12 @@ export class VerifyModule {
   private replayGuard: ReplayGuard;
 
   constructor(options: VerifyModuleOptions = {}) {
-    this.client = createPublicClient({
-      chain: base,
-      transport: http(options.rpcUrl ?? "https://mainnet.base.org"),
-    }) as PublicClient;
+    this.client =
+      options.client ??
+      (createPublicClient({
+        chain: base,
+        transport: http(options.rpcUrl ?? "https://mainnet.base.org"),
+      }) as PublicClient);
 
     this.replayGuard = options.replayGuard ?? new ReplayGuard();
   }
@@ -113,6 +154,65 @@ export class VerifyModule {
     const { from, to, value, validAfter, validBefore, nonce } = authorization;
 
     try {
+      // The fields are signed as typed data, so they have to parse exactly as
+      // the contract will read them.
+      if (!isAddress(from, { strict: false }) || !isAddress(to, { strict: false })) {
+        return { valid: false, reason: "invalid_address" };
+      }
+      if (!DECIMAL_UINT.test(value) || BigInt(value) === 0n) {
+        return { valid: false, reason: "invalid_value" };
+      }
+      const after = validAfter || "0";
+      if (!DECIMAL_UINT.test(after) || !DECIMAL_UINT.test(validBefore)) {
+        return { valid: false, reason: "invalid_validity_window" };
+      }
+      if (!BYTES32.test(nonce)) {
+        return { valid: false, reason: "invalid_nonce" };
+      }
+      if (!/^0x[0-9a-fA-F]+$/.test(signature)) {
+        return { valid: false, reason: "invalid_signature_format" };
+      }
+
+      // The signature has to be the payer's over exactly these fields.
+      // Checking its length only let any 130 hex characters through, so a
+      // forged payment verified and its settlement reverted on the
+      // facilitator's gas. verifyTypedData also accepts ERC-1271 smart-wallet
+      // signatures, which USDC's bytes-signature overload settles.
+      const signedByPayer = await this.client.verifyTypedData({
+        address: from as `0x${string}`,
+        domain: USDC_BASE_DOMAIN,
+        types: TRANSFER_WITH_AUTHORIZATION_TYPES,
+        primaryType: "TransferWithAuthorization",
+        message: {
+          from: from as `0x${string}`,
+          to: to as `0x${string}`,
+          value: BigInt(value),
+          validAfter: BigInt(after),
+          validBefore: BigInt(validBefore),
+          nonce: nonce as `0x${string}`,
+        },
+        signature: signature as `0x${string}`,
+      });
+
+      if (!signedByPayer) {
+        return { valid: false, reason: "invalid_signature" };
+      }
+
+      // The contract is the authority on whether the nonce is spent. The
+      // in-memory replay guard is lost on restart, is not shared between
+      // instances and forgets after its TTL, while the authorization can stay
+      // valid far longer.
+      const nonceSpent = await this.client.readContract({
+        address: USDC_BASE,
+        abi: EIP3009_ABI,
+        functionName: "authorizationState",
+        args: [from as `0x${string}`, nonce as `0x${string}`],
+      });
+
+      if (nonceSpent) {
+        return { valid: false, reason: "nonce_already_used" };
+      }
+
       // Check USDC balance of the payer
       const balance = await this.client.readContract({
         address: USDC_BASE,
@@ -130,9 +230,7 @@ export class VerifyModule {
         };
       }
 
-      // Verify the EIP-3009 signature by attempting an eth_call to simulate
-      // In production, we'd recover the signer from the signature and verify it matches `from`
-      // For now, we validate the signature format
+      // Kept as a cheap backstop; the signature itself was verified above
       if (!signature || signature.length < 130) {
         return { valid: false, reason: "invalid_signature_format" };
       }
