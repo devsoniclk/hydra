@@ -2,14 +2,16 @@
  * ReplayGuard - nonce/expiry/replay protection
  *
  * Tracks used nonces to prevent replay attacks.
- * In-memory store with optional Redis adapter.
+ *
+ * The store is in memory and belongs to one process. Several instances behind
+ * a load balancer each keep their own, which costs only wasted broadcasts: the
+ * token contract rejects a reused EIP-3009 nonce and Solana rejects a
+ * transaction it has already seen, so the same payment cannot settle twice.
  */
 
 export interface ReplayGuardOptions {
   /** Default TTL in seconds for nonce entries (default: 3600) */
   defaultTtlSeconds?: number;
-  /** Optional Redis URL for distributed nonce tracking */
-  redisUrl?: string;
 }
 
 export class ReplayGuard {

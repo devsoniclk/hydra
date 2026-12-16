@@ -113,13 +113,27 @@ Both take `{ paymentPayload, paymentRequirements }`. Send `paymentRequirements` 
 | `PORT` | `8402` | Listen port |
 | `RPC_URL` | `https://mainnet.base.org` | EVM RPC |
 | `SETTLER_KEY` | required | Private key for settlement |
-| `REDIS_URL` | — | Nonce persistence (optional, in-memory default) |
 | `SOLANA_RPC_URL` | — | Solana RPC. Settling Solana payments is off until it is set; verify falls back to the public mainnet RPC |
 | `RECEIPT_TIMEOUT_MS` | `30000` | How long `/settle` waits for a receipt before answering `202` with the hash |
 
+The startup log shows only the scheme and host of each RPC URL, because hosted
+providers put the API key in the URL.
+
+## Running more than one instance
+
+Each instance keeps its own nonce records in memory, and they are lost on
+restart. That is safe: the USDC contract rejects a reused EIP-3009 nonce and
+Solana rejects a transaction it has already seen, so one payment can never
+settle twice. What a shared store would add is answering a retry that lands on
+another instance with the first result, instead of a nonce error. Point the
+failover client's retries at the instance that took the payment when that
+matters.
+
 ## What's not done yet
 
-Redis-backed nonce store for production persistence. Batch settlement. Additional EVM chains (Optimism, Arbitrum). The core Base + Solana flows are implemented and tested.
+A shared nonce store, so instances can answer each other's retries.
+Additional EVM chains (Optimism, Arbitrum). The core Base + Solana flows and
+batched settlement (`BatchSettler`) are implemented and tested.
 
 ## License
 

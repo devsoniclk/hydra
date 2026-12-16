@@ -6,7 +6,8 @@ If you discover a security vulnerability in Hydra, please report it responsibly.
 
 **DO NOT** open a public GitHub issue for security vulnerabilities.
 
-Instead, please email security concerns to: **security@hydra.dev** (placeholder — replace with your actual contact)
+Instead, open an issue titled "Security contact request" with no details of
+the problem, and I'll reply with a private way to send them.
 
 ### What to include
 
@@ -32,12 +33,16 @@ The `SETTLER_KEY` environment variable contains a private key with on-chain auth
 
 ### Replay Protection
 
-Hydra implements nonce-based replay protection. The in-memory store is suitable for single-instance deployments. For multi-instance deployments, use the Redis adapter (`REDIS_URL`) to share nonce state across instances.
+Hydra tracks the nonces it has broadcast in memory, per instance. A payment
+still cannot settle twice across instances, because the USDC contract rejects a
+reused EIP-3009 nonce and Solana rejects a transaction it has already seen.
+There is no shared store yet, so a retry that reaches a different instance gets
+a nonce error rather than the first result.
 
 ### Network Trust
 
 The facilitator submits transactions on behalf of payers. Ensure:
-- The RPC endpoint (`RPC_URL`) is trusted and reliable
+- The RPC endpoints (`RPC_URL`, `SOLANA_RPC_URL`) are trusted and reliable. Hydra logs only their host, but treat the full URLs as secrets
 - TLS is used for all facilitator ↔ client communication
 - The settlement private key has minimal on-chain permissions
 
