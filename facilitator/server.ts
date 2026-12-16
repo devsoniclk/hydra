@@ -11,7 +11,14 @@ import { VerifyModule } from "./verify.js";
 import { SettleModule } from "./settle/index.js";
 import { ReceiptGenerator } from "./receipts.js";
 import { ReplayGuard } from "./replay-guard.js";
-import type { PaymentPayload } from "./types.js";
+import type { PaymentPayload, PaymentRequirements } from "./types.js";
+
+/** Request body of /verify and /settle */
+interface PaymentRequest {
+  paymentPayload: PaymentPayload;
+  /** The resource server's price and address; checked when present */
+  paymentRequirements?: PaymentRequirements;
+}
 
 const PORT = parseInt(process.env.PORT ?? "8402", 10);
 const RPC_URL = process.env.RPC_URL ?? "https://mainnet.base.org";
@@ -58,13 +65,16 @@ app.get("/health", (c) => {
 // Verify endpoint
 app.post("/verify", async (c) => {
   try {
-    const body = await c.req.json<{ paymentPayload: PaymentPayload }>();
+    const body = await c.req.json<PaymentRequest>();
 
     if (!body.paymentPayload) {
       return c.json({ valid: false, reason: "missing_payment_payload" }, 400);
     }
 
-    const result = await verifyModule.verifyPayment(body.paymentPayload);
+    const result = await verifyModule.verifyPayment(
+      body.paymentPayload,
+      body.paymentRequirements,
+    );
 
     if (!result.valid) {
       return c.json(result, 402);
@@ -80,14 +90,17 @@ app.post("/verify", async (c) => {
 // Settle endpoint
 app.post("/settle", async (c) => {
   try {
-    const body = await c.req.json<{ paymentPayload: PaymentPayload }>();
+    const body = await c.req.json<PaymentRequest>();
 
     if (!body.paymentPayload) {
       return c.json({ success: false, error: "missing_payment_payload" }, 400);
     }
 
-    // Verify first
-    const verifyResult = await verifyModule.verifyPayment(body.paymentPayload);
+    // Verify first, against the requirements when the caller sends them
+    const verifyResult = await verifyModule.verifyPayment(
+      body.paymentPayload,
+      body.paymentRequirements,
+    );
     if (!verifyResult.valid) {
       return c.json(
         { success: false, error: `verification_failed: ${verifyResult.reason}` },

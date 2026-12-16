@@ -6,7 +6,7 @@
 
 import { type PublicClient, createPublicClient, http, formatUnits, parseAbi } from "viem";
 import { base } from "viem/chains";
-import type { PaymentPayload, VerifyResult } from "./types.js";
+import type { PaymentPayload, PaymentRequirements, VerifyResult } from "./types.js";
 import { ReplayGuard } from "./replay-guard.js";
 
 /** USDC contract address on Base */
@@ -25,6 +25,46 @@ export interface VerifyModuleOptions {
   replayGuard?: ReplayGuard;
 }
 
+/**
+ * Compare a payload with the requirements it claims to satisfy
+ *
+ * Returns the reason it falls short, or undefined when it matches.
+ */
+export function checkRequirements(
+  payload: PaymentPayload,
+  requirements: PaymentRequirements,
+): string | undefined {
+  const { to, value } = payload.payload.authorization;
+
+  if (requirements.scheme !== payload.scheme) return "scheme_mismatch";
+  if (requirements.network !== payload.network) return "network_mismatch";
+
+  // EVM addresses are case-insensitive hex; Solana's base58 is not.
+  if (typeof requirements.payTo !== "string" || !requirements.payTo) return "recipient_mismatch";
+  const sameRecipient =
+    payload.network === "base"
+      ? to.toLowerCase() === requirements.payTo.toLowerCase()
+      : to === requirements.payTo;
+  if (!sameRecipient) return "recipient_mismatch";
+
+  if (!/^\d+$/.test(value) || !/^\d+$/.test(String(requirements.maxAmountRequired))) {
+    return "invalid_amount";
+  }
+  if (BigInt(value) < BigInt(requirements.maxAmountRequired)) {
+    return "insufficient_amount";
+  }
+
+  if (
+    requirements.asset &&
+    payload.network === "base" &&
+    requirements.asset.toLowerCase() !== USDC_BASE.toLowerCase()
+  ) {
+    return "unsupported_asset";
+  }
+
+  return undefined;
+}
+
 export class VerifyModule {
   private client: PublicClient;
   private replayGuard: ReplayGuard;
@@ -40,8 +80,15 @@ export class VerifyModule {
 
   /**
    * Verify a payment payload
+   *
+   * Pass the resource server's requirements to check that the payment goes to
+   * its address and covers its price. Without them only the payload's own
+   * consistency is checked, and a payer can name any recipient and amount.
    */
-  async verifyPayment(payload: PaymentPayload): Promise<VerifyResult> {
+  async verifyPayment(
+    payload: PaymentPayload,
+    requirements?: PaymentRequirements,
+  ): Promise<VerifyResult> {
     try {
       // 1. Check x402 version
       if (payload.x402Version !== 1) {
@@ -68,6 +115,14 @@ export class VerifyModule {
 
       if (!from || !to || !value || !validBefore || !nonce) {
         return { valid: false, reason: "incomplete_authorization" };
+      }
+
+      // 4b. Check the payment against what the resource server asked for
+      if (requirements) {
+        const mismatch = checkRequirements(payload, requirements);
+        if (mismatch) {
+          return { valid: false, reason: mismatch };
+        }
       }
 
       // 5. Check expiry
