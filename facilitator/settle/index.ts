@@ -2,7 +2,11 @@
  * Settle module - routes settlements to the appropriate chain settler
  */
 
-import type { PaymentPayload, SettleResult } from "../types.js";
+import type {
+  PaymentPayload,
+  SettleResult,
+  SettlementStatus,
+} from "../types.js";
 import { BaseSettler, type BaseSettlerOptions } from "./base.js";
 import { SolanaSettler, type SolanaSettlerOptions } from "./solana.js";
 
@@ -15,6 +19,8 @@ export interface SettleModuleOptions {
   rpcUrl?: string;
   /** Settler private key */
   settlerKey?: string;
+  /** How long to wait for a receipt before reporting the transfer as pending */
+  receiptTimeoutMs?: number;
 }
 
 export { BaseSettler } from "./base.js";
@@ -33,6 +39,7 @@ export class SettleModule {
       this.baseSettler = new BaseSettler({
         rpcUrl: options.base?.rpcUrl ?? rpcUrl,
         privateKey: options.base?.privateKey ?? settlerKey!,
+        receiptTimeoutMs: options.receiptTimeoutMs ?? options.base?.receiptTimeoutMs,
       });
     }
 
@@ -65,5 +72,21 @@ export class SettleModule {
       default:
         return { success: false, error: `unsupported_network: ${payload.network}` };
     }
+  }
+
+  /**
+   * Check a hash this facilitator already broadcast, without waiting for it
+   *
+   * Returns undefined for networks that cannot look a hash up, which leaves the
+   * original result in place.
+   */
+  async checkSettlement(
+    network: string,
+    txHash: string,
+  ): Promise<SettlementStatus | undefined> {
+    if (network === "base" && this.baseSettler) {
+      return this.baseSettler.checkSettlement(txHash);
+    }
+    return undefined;
   }
 }

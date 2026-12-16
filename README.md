@@ -24,7 +24,8 @@ Implements the full x402 verify + settle flow for Base/USDC (EIP-3009) and Solan
 ## Failover client
 
 ```typescript
-import { FailoverClient } from "hydra/client";
+// Not published to npm. From a clone, import it directly:
+import { FailoverClient } from "./client/index.js";
 
 const client = new FailoverClient({
   facilitators: [
@@ -46,11 +47,42 @@ const result = await client.settle(paymentPayload);
 
 The router runs health checks on all configured facilitators and maintains a circuit breaker per endpoint. Failed facilitators get removed from rotation and retried after `circuitBreakerDurationMs`.
 
+## When a settlement is slow or uncertain
+
+A settle is the one call where a failure is not automatically safe to retry: a
+facilitator that broadcast the transfer and then lost the receipt has already
+moved the payer's money. So every settle result says where it got to, and every
+result that has a hash carries it, failures included.
+
+| `outcome` | HTTP | What it means |
+|---|---|---|
+| `settled` | 200 | Confirmed on chain, `txHash` is final |
+| `pending` | 202 | Broadcast, not confirmed inside `RECEIPT_TIMEOUT_MS`. `txHash` identifies the transfer |
+| `reverted` | 500 | Mined and reverted. The nonce is spent, so retrying cannot help |
+| `not_broadcast` | 500 | Rejected before it reached the chain. Safe to retry, `retryable: true` |
+| `unknown` | 202 | Failed after it may have reached the chain, and there is no hash |
+
+A facilitator remembers each authorization nonce it broadcast, so the same
+payment sent twice answers with the first attempt's result instead of submitting
+a second transfer, and it turns into `settled` if the receipt has landed in the
+meantime.
+
+`FailoverClient` reads this. It moves to the next facilitator only when the
+facilitator says nothing was broadcast, or refuses with a 4xx. A 5xx with no
+outcome, a 202, or its own timeout stops the failover and returns the hash,
+because the same authorization can only settle once and a second facilitator
+would just fail on the nonce. An exact retry of a payment that settled or is
+pending returns the first result rather than posting it again.
+
+The client's `settleTimeout` (default 60s) has to outlast the facilitator's
+receipt wait, or the client aborts a settlement the facilitator is still
+working on.
+
 ## API endpoints
 
 `POST /verify` — validates signature, balance, nonce, expiry without settling.
 
-`POST /settle` — settles on-chain and returns `{ txHash, blockNumber, proof }`.
+`POST /settle` — settles on-chain and returns `{ txHash, blockNumber, proof }`, or `202` with the `txHash` when the transfer is broadcast but not confirmed yet.
 
 `GET /health` — uptime + version check for load balancers and the failover client.
 
@@ -62,6 +94,7 @@ The router runs health checks on all configured facilitators and maintains a cir
 | `RPC_URL` | `https://mainnet.base.org` | EVM RPC |
 | `SETTLER_KEY` | required | Private key for settlement |
 | `REDIS_URL` | — | Nonce persistence (optional, in-memory default) |
+| `RECEIPT_TIMEOUT_MS` | `30000` | How long `/settle` waits for a receipt before answering `202` with the hash |
 
 ## What's not done yet
 
