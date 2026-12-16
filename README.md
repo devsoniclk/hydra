@@ -19,7 +19,7 @@ docker run -p 8402:8402 \
   hydra
 ```
 
-Implements the full x402 verify + settle flow for Base/USDC (EIP-3009) and Solana. Replay protection via nonce deduplication. Receipts via `X-PAYMENT-RESPONSE` header.
+Implements the full x402 verify + settle flow for Base/USDC (EIP-3009) and Solana/USDC. Replay protection via nonce deduplication. Receipts via `X-PAYMENT-RESPONSE` header.
 
 ## Failover client
 
@@ -78,6 +78,24 @@ The client's `settleTimeout` (default 60s) has to outlast the facilitator's
 receipt wait, or the client aborts a settlement the facilitator is still
 working on.
 
+## Solana payments
+
+On Solana the payer builds and signs the whole transaction, and pays its fee, so
+Hydra needs no key of its own there. The payload carries it like this:
+
+- `payload.signature`: the base64 transaction, fully signed by the payer
+- `authorization.from`: the payer's wallet, which must own the source token account and sign the transfer
+- `authorization.to`: the recipient's wallet. Hydra checks on chain that the destination token account belongs to it and holds USDC
+- `authorization.value`: the amount in base units (6 decimals)
+- `authorization.nonce`: the transaction id, which is the transaction's first signature in base58
+
+The transaction may hold one SPL Token `TransferChecked` of USDC and optional
+ComputeBudget instructions, and nothing else. Address lookup tables are refused.
+`/verify` checks every signature, the transfer, the destination account and a
+simulation. `/settle` does the same checks, sends the transaction and waits for
+it to be confirmed, answering `202` with the transaction id if it is still
+pending when `RECEIPT_TIMEOUT_MS` runs out.
+
 ## API endpoints
 
 `POST /verify` — validates signature, balance, nonce, expiry without settling.
@@ -96,6 +114,7 @@ Both take `{ paymentPayload, paymentRequirements }`. Send `paymentRequirements` 
 | `RPC_URL` | `https://mainnet.base.org` | EVM RPC |
 | `SETTLER_KEY` | required | Private key for settlement |
 | `REDIS_URL` | — | Nonce persistence (optional, in-memory default) |
+| `SOLANA_RPC_URL` | — | Solana RPC. Settling Solana payments is off until it is set; verify falls back to the public mainnet RPC |
 | `RECEIPT_TIMEOUT_MS` | `30000` | How long `/settle` waits for a receipt before answering `202` with the hash |
 
 ## What's not done yet

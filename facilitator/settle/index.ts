@@ -24,7 +24,7 @@ export interface SettleModuleOptions {
 }
 
 export { BaseSettler } from "./base.js";
-export { SolanaSettler } from "./solana.js";
+export { SolanaSettler, DEFAULT_SOLANA_RPC_URL } from "./solana.js";
 
 export class SettleModule {
   private baseSettler: BaseSettler | null = null;
@@ -43,11 +43,14 @@ export class SettleModule {
       });
     }
 
-    // Initialize Solana settler if configured
-    if (options.solana) {
+    // Initialize the Solana settler when an RPC is configured. The payer signs
+    // and pays the fee, so no settlement key is needed.
+    const solanaRpcUrl = options.solana?.rpcUrl ?? process.env.SOLANA_RPC_URL;
+    if (options.solana || solanaRpcUrl) {
       this.solanaSettler = new SolanaSettler({
-        rpcUrl: options.solana.rpcUrl,
-        privateKey: options.solana.privateKey,
+        ...options.solana,
+        rpcUrl: solanaRpcUrl,
+        confirmTimeoutMs: options.solana?.confirmTimeoutMs ?? options.receiptTimeoutMs,
       });
     }
   }
@@ -86,6 +89,9 @@ export class SettleModule {
   ): Promise<SettlementStatus | undefined> {
     if (network === "base" && this.baseSettler) {
       return this.baseSettler.checkSettlement(txHash);
+    }
+    if (network === "solana" && this.solanaSettler) {
+      return this.solanaSettler.checkSettlement(txHash);
     }
     return undefined;
   }
