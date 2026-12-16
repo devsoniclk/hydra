@@ -73,6 +73,10 @@ export class SettleEndpoint {
   private readonly recordTtlMs: number;
   private readonly now: () => number;
   private readonly records = new Map<string, SettleRecord>();
+  private readonly inFlight = new Map<
+    string,
+    { payload: PaymentPayload; promise: Promise<SettleResponse> }
+  >();
 
   constructor(options: SettleEndpointOptions) {
     this.verifyModule = options.verifyModule;
@@ -95,8 +99,29 @@ export class SettleEndpoint {
       };
     }
 
+    // A duplicate that arrives while the first attempt is still waiting on its
+    // receipt shares that attempt instead of broadcasting the transfer again.
+    const key = authorizationKey(paymentPayload);
+    const running = key ? this.inFlight.get(key) : undefined;
+    if (running && sameAuthorization(running.payload, paymentPayload)) {
+      return running.promise;
+    }
+
+    const promise = this.process(paymentPayload, key);
+    if (key && !running) {
+      this.inFlight.set(key, { payload: paymentPayload, promise });
+      void promise.finally(() => {
+        if (this.inFlight.get(key)?.promise === promise) this.inFlight.delete(key);
+      });
+    }
+    return promise;
+  }
+
+  private async process(
+    paymentPayload: PaymentPayload,
+    key: string | undefined,
+  ): Promise<SettleResponse> {
     try {
-      const key = authorizationKey(paymentPayload);
       const known = key ? this.lookup(key) : undefined;
 
       // Only an exact retry is answered from the record. A different payment

@@ -239,6 +239,24 @@ describe("SettleEndpoint", () => {
     expect(second.body.txHash).toBe(first.body.txHash);
   });
 
+  it("does not broadcast twice when the same authorization arrives concurrently", async () => {
+    let release: (r: SettleResult) => void = () => {};
+    const { endpoint, calls } = endpointWith({
+      settle: () => new Promise<SettleResult>((resolve) => (release = resolve)),
+    });
+
+    const first = endpoint.handle({ paymentPayload: payment });
+    const second = endpoint.handle({ paymentPayload: payment });
+    await new Promise((r) => setTimeout(r, 0));
+    release({ success: true, txHash: "0xabc", blockNumber: 7n, outcome: "settled" });
+
+    const [a, b] = await Promise.all([first, second]);
+    expect(calls.settle).toBe(1);
+    expect(calls.verify).toBe(1);
+    expect(a.status).toBe(200);
+    expect(b.body.txHash).toBe(a.body.txHash);
+  });
+
   it("re-checks a pending transfer and reports it settled once it lands", async () => {
     const { endpoint, calls } = endpointWith({
       settle: async () => pendingResult,
