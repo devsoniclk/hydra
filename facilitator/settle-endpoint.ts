@@ -9,6 +9,7 @@
 import type {
   AcceptanceProof,
   PaymentPayload,
+  PaymentRequirements,
   SettleResult,
   SettlementStatus,
   VerifyResult,
@@ -17,7 +18,10 @@ import type { ReceiptGenerator } from "./receipts.js";
 
 /** The part of VerifyModule this endpoint needs */
 export interface VerifyLike {
-  verifyPayment(payload: PaymentPayload): Promise<VerifyResult>;
+  verifyPayment(
+    payload: PaymentPayload,
+    requirements?: PaymentRequirements,
+  ): Promise<VerifyResult>;
 }
 
 /** The part of SettleModule this endpoint needs */
@@ -88,9 +92,11 @@ export class SettleEndpoint {
   }
 
   async handle(body: unknown): Promise<SettleResponse> {
-    const paymentPayload = (
-      body as { paymentPayload?: PaymentPayload } | null | undefined
-    )?.paymentPayload;
+    const request = body as
+      | { paymentPayload?: PaymentPayload; paymentRequirements?: PaymentRequirements }
+      | null
+      | undefined;
+    const paymentPayload = request?.paymentPayload;
 
     if (!paymentPayload) {
       return {
@@ -107,7 +113,7 @@ export class SettleEndpoint {
       return running.promise;
     }
 
-    const promise = this.process(paymentPayload, key);
+    const promise = this.process(paymentPayload, key, request?.paymentRequirements);
     if (key && !running) {
       this.inFlight.set(key, { payload: paymentPayload, promise });
       void promise.finally(() => {
@@ -120,6 +126,7 @@ export class SettleEndpoint {
   private async process(
     paymentPayload: PaymentPayload,
     key: string | undefined,
+    requirements: PaymentRequirements | undefined,
   ): Promise<SettleResponse> {
     try {
       const known = key ? this.lookup(key) : undefined;
@@ -132,7 +139,7 @@ export class SettleEndpoint {
       }
 
       // Verify first, as before
-      const verifyResult = await this.verifyModule.verifyPayment(paymentPayload);
+      const verifyResult = await this.verifyModule.verifyPayment(paymentPayload, requirements);
       if (!verifyResult.valid) {
         return {
           status: 402,

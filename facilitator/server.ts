@@ -12,7 +12,14 @@ import { SettleModule } from "./settle/index.js";
 import { SettleEndpoint, type SettleResponse, type VerifyLike } from "./settle-endpoint.js";
 import { ReceiptGenerator } from "./receipts.js";
 import { ReplayGuard } from "./replay-guard.js";
-import type { PaymentPayload } from "./types.js";
+import type { PaymentPayload, PaymentRequirements } from "./types.js";
+
+/** Request body of /verify and /settle */
+interface PaymentRequest {
+  paymentPayload: PaymentPayload;
+  /** The resource server's price and address; checked when present */
+  paymentRequirements?: PaymentRequirements;
+}
 
 const PORT = parseInt(process.env.PORT ?? "8402", 10);
 const RPC_URL = process.env.RPC_URL ?? "https://mainnet.base.org";
@@ -81,13 +88,16 @@ export function createApp(deps: AppDependencies): Hono {
   // Verify endpoint
   app.post("/verify", async (c) => {
     try {
-      const body = await c.req.json<{ paymentPayload: PaymentPayload }>();
+      const body = await c.req.json<PaymentRequest>();
 
       if (!body.paymentPayload) {
         return c.json({ valid: false, reason: "missing_payment_payload" }, 400);
       }
 
-      const result = await deps.verifyModule.verifyPayment(body.paymentPayload);
+      const result = await deps.verifyModule.verifyPayment(
+        body.paymentPayload,
+        body.paymentRequirements,
+      );
 
       if (!result.valid) {
         return c.json(result, 402);
@@ -103,7 +113,7 @@ export function createApp(deps: AppDependencies): Hono {
   // Settle endpoint
   app.post("/settle", async (c) => {
     try {
-      const body = await c.req.json<{ paymentPayload: PaymentPayload }>();
+      const body = await c.req.json<PaymentRequest>();
       const response = await deps.settleEndpoint.handle(body);
 
       if (response.header) {

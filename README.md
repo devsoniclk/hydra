@@ -84,6 +84,8 @@ working on.
 
 `POST /settle` — settles on-chain and returns `{ txHash, blockNumber, proof }`, or `202` with the `txHash` when the transfer is broadcast but not confirmed yet.
 
+Both take `{ paymentPayload, paymentRequirements }`. Send `paymentRequirements` (`scheme`, `network`, `maxAmountRequired`, `payTo`, optional `asset`) from the resource server: it is the only part that says who must be paid and how much, and Hydra rejects a payment that goes elsewhere (`recipient_mismatch`) or pays less (`insufficient_amount`). Without it Hydra checks only that the payload is consistent, so the resource server has to compare `to` and `value` itself.
+
 `GET /health` — uptime + version check for load balancers and the failover client.
 
 ## Config
