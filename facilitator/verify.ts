@@ -15,6 +15,15 @@ import {
 import { base } from "viem/chains";
 import type { PaymentPayload, PaymentRequirements, VerifyResult } from "./types.js";
 import { ReplayGuard } from "./replay-guard.js";
+import {
+  SolanaPaymentError,
+  SolanaRpc,
+  USDC_SOLANA_MINT,
+  checkDestination,
+  checkPaymentTransaction,
+  simulatePayment,
+  type SolanaRpcLike,
+} from "./solana-tx.js";
 
 /** USDC contract address on Base */
 const USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" as const;
@@ -62,6 +71,12 @@ export interface VerifyModuleOptions {
   replayGuard?: ReplayGuard;
   /** Injected public client, for tests */
   client?: PublicClient;
+  /** Solana RPC URL; defaults to SOLANA_RPC_URL, then public mainnet */
+  solanaRpcUrl?: string;
+  /** Injected Solana RPC client, for tests */
+  solanaRpc?: SolanaRpcLike;
+  /** USDC mint accepted on Solana; defaults to mainnet USDC */
+  solanaMint?: string;
 }
 
 /**
@@ -72,6 +87,7 @@ export interface VerifyModuleOptions {
 export function checkRequirements(
   payload: PaymentPayload,
   requirements: PaymentRequirements,
+  solanaMint: string = USDC_SOLANA_MINT,
 ): string | undefined {
   const { to, value } = payload.payload.authorization;
 
@@ -100,6 +116,9 @@ export function checkRequirements(
   ) {
     return "unsupported_asset";
   }
+  if (requirements.asset && payload.network === "solana" && requirements.asset !== solanaMint) {
+    return "unsupported_asset";
+  }
 
   return undefined;
 }
@@ -107,6 +126,8 @@ export function checkRequirements(
 export class VerifyModule {
   private client: PublicClient;
   private replayGuard: ReplayGuard;
+  private solanaRpc: SolanaRpcLike;
+  private solanaMint: string;
 
   constructor(options: VerifyModuleOptions = {}) {
     this.client =
@@ -117,6 +138,13 @@ export class VerifyModule {
       }) as PublicClient);
 
     this.replayGuard = options.replayGuard ?? new ReplayGuard();
+
+    this.solanaRpc =
+      options.solanaRpc ??
+      new SolanaRpc(
+        options.solanaRpcUrl ?? process.env.SOLANA_RPC_URL ?? "https://api.mainnet-beta.solana.com",
+      );
+    this.solanaMint = options.solanaMint ?? USDC_SOLANA_MINT;
   }
 
   /**
@@ -160,7 +188,7 @@ export class VerifyModule {
 
       // 4b. Check the payment against what the resource server asked for
       if (requirements) {
-        const mismatch = checkRequirements(payload, requirements);
+        const mismatch = checkRequirements(payload, requirements, this.solanaMint);
         if (mismatch) {
           return { valid: false, reason: mismatch };
         }
@@ -302,19 +330,24 @@ export class VerifyModule {
 
   /**
    * Verify a Solana payment
+   *
+   * The payload's signature field carries the payer's signed transaction,
+   * base64. It has to be a single USDC TransferChecked from the payer, for
+   * exactly the authorized amount, into a token account the payee owns, and it
+   * has to pass simulation. The authorization's nonce is the transaction id.
    */
   private async verifySolanaPayment(payload: PaymentPayload): Promise<VerifyResult> {
-    const { authorization, signature } = payload.payload;
+    const { authorization, signature: transaction } = payload.payload;
 
     try {
-      // For Solana, we verify the transfer signature
-      // In production, this would verify against Solana's SPL Token program
-      if (!signature || signature.length < 64) {
-        return { valid: false, reason: "invalid_solana_signature" };
-      }
-
+      const { transfer } = checkPaymentTransaction(transaction, authorization, this.solanaMint);
+      await checkDestination(this.solanaRpc, transfer.destination, authorization.to, this.solanaMint);
+      await simulatePayment(this.solanaRpc, transaction);
       return { valid: true };
     } catch (error) {
+      if (error instanceof SolanaPaymentError) {
+        return { valid: false, reason: error.message };
+      }
       const message = error instanceof Error ? error.message : "unknown_error";
       return { valid: false, reason: `solana_verification_error: ${message}` };
     }

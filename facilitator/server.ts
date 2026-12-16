@@ -54,6 +54,7 @@ const SETTLER_KEY = (() => {
   }
 })();
 const REDIS_URL = process.env.REDIS_URL ?? "";
+const SOLANA_RPC_URL = process.env.SOLANA_RPC_URL ?? "";
 const LOG_LEVEL = process.env.LOG_LEVEL ?? "info";
 const RECEIPT_TIMEOUT_MS = parseInt(process.env.RECEIPT_TIMEOUT_MS ?? "30000", 10);
 
@@ -150,12 +151,14 @@ const replayGuard = new ReplayGuard({
 const verifyModule = new VerifyModule({
   rpcUrl: RPC_URL,
   replayGuard,
+  solanaRpcUrl: SOLANA_RPC_URL || undefined,
 });
 
 const settleModule = new SettleModule({
   rpcUrl: RPC_URL,
   settlerKey: SETTLER_KEY || undefined,
   receiptTimeoutMs: RECEIPT_TIMEOUT_MS,
+  solana: SOLANA_RPC_URL ? { rpcUrl: SOLANA_RPC_URL } : undefined,
 });
 
 const receiptGenerator = new ReceiptGenerator();
@@ -178,6 +181,7 @@ const server = {
 console.log(`Hydra facilitator starting on port ${PORT}`);
 console.log(`  RPC URL: ${RPC_URL}`);
 console.log(`  Settler: ${SETTLER_KEY ? "configured" : "not configured (verify-only mode)"}`);
+console.log(`  Solana: ${SOLANA_RPC_URL ? `settling via ${SOLANA_RPC_URL}` : "not configured (set SOLANA_RPC_URL to settle)"}`);
 console.log(`  Redis: ${REDIS_URL || "in-memory nonces"}`);
 console.log(`  Receipt wait: ${RECEIPT_TIMEOUT_MS}ms`);
 
