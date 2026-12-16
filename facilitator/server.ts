@@ -45,6 +45,32 @@ export function parseSettlerKey(raw: string): string {
   return raw;
 }
 
+/**
+ * Describe an RPC URL for the startup log without leaking its credentials
+ *
+ * Hosted RPC providers put the API key in the path, the query or the user
+ * info, and the whole URL used to be printed, so the key ended up in every log
+ * aggregator the process wrote to. Only the scheme and host are shown.
+ */
+export function describeUrl(raw: string): string {
+  try {
+    const url = new URL(raw);
+    const hidden = url.username || url.password || url.pathname.length > 1 || url.search;
+    return `${url.protocol}//${url.host}${hidden ? " (path and credentials hidden)" : ""}`;
+  } catch {
+    return "set (not a valid URL)";
+  }
+}
+
+/** Read RECEIPT_TIMEOUT_MS, refusing anything that is not a positive whole number */
+export function parseReceiptTimeout(raw: string | undefined): number {
+  if (raw === undefined || raw === "") return 30_000;
+  if (!/^\d+$/.test(raw) || Number(raw) <= 0) {
+    throw new Error(`RECEIPT_TIMEOUT_MS must be a positive number of milliseconds, got "${raw}"`);
+  }
+  return Number(raw);
+}
+
 const SETTLER_KEY = (() => {
   try {
     return parseSettlerKey(process.env.SETTLER_KEY ?? "");
@@ -56,7 +82,14 @@ const SETTLER_KEY = (() => {
 const REDIS_URL = process.env.REDIS_URL ?? "";
 const SOLANA_RPC_URL = process.env.SOLANA_RPC_URL ?? "";
 const LOG_LEVEL = process.env.LOG_LEVEL ?? "info";
-const RECEIPT_TIMEOUT_MS = parseInt(process.env.RECEIPT_TIMEOUT_MS ?? "30000", 10);
+const RECEIPT_TIMEOUT_MS = (() => {
+  try {
+    return parseReceiptTimeout(process.env.RECEIPT_TIMEOUT_MS);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  }
+})();
 
 const startTime = Date.now();
 
@@ -144,7 +177,6 @@ export function createApp(deps: AppDependencies): Hono {
 
 // Initialize components
 const replayGuard = new ReplayGuard({
-  redisUrl: REDIS_URL || undefined,
   defaultTtlSeconds: 3600,
 });
 
@@ -179,10 +211,15 @@ const server = {
 };
 
 console.log(`Hydra facilitator starting on port ${PORT}`);
-console.log(`  RPC URL: ${RPC_URL}`);
+console.log(`  RPC URL: ${describeUrl(RPC_URL)}`);
 console.log(`  Settler: ${SETTLER_KEY ? "configured" : "not configured (verify-only mode)"}`);
-console.log(`  Solana: ${SOLANA_RPC_URL ? `settling via ${SOLANA_RPC_URL}` : "not configured (set SOLANA_RPC_URL to settle)"}`);
-console.log(`  Redis: ${REDIS_URL || "in-memory nonces"}`);
+console.log(`  Solana: ${SOLANA_RPC_URL ? `settling via ${describeUrl(SOLANA_RPC_URL)}` : "not configured (set SOLANA_RPC_URL to settle)"}`);
+console.log("  Nonces: in memory, per instance");
+if (REDIS_URL) {
+  console.warn(
+    "  REDIS_URL is set but not used: Hydra has no shared nonce store yet, so each instance keeps its own.",
+  );
+}
 console.log(`  Receipt wait: ${RECEIPT_TIMEOUT_MS}ms`);
 
 export { app };
