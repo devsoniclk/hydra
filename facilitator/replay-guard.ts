@@ -54,14 +54,36 @@ export class ReplayGuard {
   }
 
   /**
-   * Check if a timestamp-based expiry has passed
+   * Parse a unix timestamp the way the token contract reads it, in ms
+   *
+   * Only a plain non-negative integer counts: "abc" parsed to NaN, which
+   * compares false against everything, and "12abc" parsed to 12. Returns
+   * null for anything else.
    */
-  isExpired(validBefore: string | number): boolean {
-    const expiryTimestamp =
-      typeof validBefore === "string" ? parseInt(validBefore, 10) : validBefore;
+  static parseTimestampMs(value: string | number): number | null {
+    let timestamp: number;
+
+    if (typeof value === "number") {
+      if (!Number.isInteger(value) || value < 0) return null;
+      timestamp = value;
+    } else {
+      if (!/^\d+$/.test(value)) return null;
+      timestamp = Number(value);
+    }
 
     // x402 uses seconds; convert to ms if needed
-    const expiryMs = expiryTimestamp > 1e12 ? expiryTimestamp : expiryTimestamp * 1000;
+    return timestamp > 1e12 ? timestamp : timestamp * 1000;
+  }
+
+  /**
+   * Check if a timestamp-based expiry has passed
+   *
+   * An expiry that is not a valid timestamp counts as passed. It used to
+   * count as never expiring, because NaN is not greater than anything.
+   */
+  isExpired(validBefore: string | number): boolean {
+    const expiryMs = ReplayGuard.parseTimestampMs(validBefore);
+    if (expiryMs === null) return true;
 
     return Date.now() > expiryMs;
   }

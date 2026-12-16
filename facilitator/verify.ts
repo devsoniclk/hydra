@@ -77,8 +77,10 @@ export class VerifyModule {
 
       // 6. Check validAfter (not before this time)
       if (validAfter) {
-        const validAfterNum = parseInt(validAfter, 10);
-        const validAfterMs = validAfterNum > 1e12 ? validAfterNum : validAfterNum * 1000;
+        const validAfterMs = ReplayGuard.parseTimestampMs(validAfter);
+        if (validAfterMs === null) {
+          return { valid: false, reason: "invalid_valid_after" };
+        }
         if (Date.now() < validAfterMs) {
           return { valid: false, reason: "authorization_not_yet_valid" };
         }
