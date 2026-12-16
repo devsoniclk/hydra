@@ -128,7 +128,12 @@ export interface BatchResult {
   index: number;
   success: boolean;
   txHash?: string;
+  blockNumber?: bigint;
   error?: string;
+  /** Where the attempt got to. A failure with a hash may still land. */
+  outcome?: SettleOutcome;
+  /** True when re-sending the same payment cannot hide a transfer that landed. */
+  retryable?: boolean;
 }
 
 /** Facilitator event types */
