@@ -9,7 +9,8 @@ services:
       - PORT=8402
       - RPC_URL=${RPC_URL:-https://mainnet.base.org}
       - SETTLER_KEY=${SETTLER_KEY}
-      - REDIS_URL=${REDIS_URL:-}
+      - SOLANA_RPC_URL=${SOLANA_RPC_URL:-}
+      - RECEIPT_TIMEOUT_MS=${RECEIPT_TIMEOUT_MS:-30000}
       - LOG_LEVEL=${LOG_LEVEL:-info}
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8402/health"]
