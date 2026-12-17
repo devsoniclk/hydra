@@ -80,21 +80,3 @@ describe("ReceiptGenerator", () => {
     expect(header).toBeNull();
   });
 });
-
-describe("BatchSettler", () => {
-  it("should track pending count", async () => {
-    // Simple structural test without actual settlement
-    const { BatchSettler } = await import("../facilitator/batch.js");
-    const { SettleModule } = await import("../facilitator/settle/index.js");
-
-    const settleModule = new SettleModule();
-    const batchSettler = new BatchSettler({
-      batchSize: 5,
-      flushIntervalMs: 60_000,
-      settleModule,
-    });
-
-    expect(batchSettler.pendingCount).toBe(0);
-    batchSettler.destroy();
-  });
-});

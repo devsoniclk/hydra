@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, afterEach } from "vitest";
+import { createServer, type Server } from "node:http";
 import { FailoverClient } from "../client/failover.js";
 import type { PaymentPayload } from "../facilitator/types.js";
 
@@ -101,5 +102,316 @@ describe("FailoverClient", () => {
 
     // Should not throw
     client.destroy();
+  });
+});
+
+interface StubFacilitator {
+  url: string;
+  requests: Array<{ path: string; body: unknown }>;
+  close: () => Promise<void>;
+}
+
+type StubHandler = (
+  request: { path: string; body: unknown },
+  respond: (status: number, body: unknown) => void,
+) => void;
+
+async function stubFacilitator(handler: StubHandler): Promise<StubFacilitator> {
+  const requests: Array<{ path: string; body: unknown }> = [];
+
+  const server: Server = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      let body: unknown;
+      try {
+        body = raw ? JSON.parse(raw) : undefined;
+      } catch {
+        body = raw;
+      }
+
+      const path = req.url ?? "";
+      requests.push({ path, body });
+
+      if (path === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+
+      handler({ path, body }, (status, payload) => {
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      });
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+
+  return {
+    url: `http://127.0.0.1:${port}`,
+    requests,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+describe("FailoverClient settlement safety", () => {
+  let client: FailoverClient;
+  const stubs: StubFacilitator[] = [];
+
+  async function stub(handler: StubHandler): Promise<StubFacilitator> {
+    const created = await stubFacilitator(handler);
+    stubs.push(created);
+    return created;
+  }
+
+  const settleRequests = (facilitator: StubFacilitator) =>
+    facilitator.requests.filter((request) => request.path === "/settle");
+
+  afterEach(async () => {
+    if (client) client.destroy();
+    while (stubs.length > 0) {
+      await stubs.pop()!.close();
+    }
+  });
+
+  it("keeps the hash of a pending transfer and does not resend it elsewhere", async () => {
+    const pending = await stub((_request, respond) =>
+      respond(202, {
+        success: false,
+        txHash: "0xdeadbeef",
+        outcome: "pending",
+        mayHaveBroadcast: true,
+        retryable: false,
+        error: "base_settlement_pending: 0xdeadbeef was broadcast but confirmation was not observed",
+      }),
+    );
+    const next = await stub((_request, respond) =>
+      respond(200, { success: true, txHash: "0xsecond", outcome: "settled" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [pending.url, next.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const result = await client.settle(mockPayment);
+
+    expect(result.success).toBe(false);
+    expect(result.txHash).toBe("0xdeadbeef");
+    expect(result.outcome).toBe("pending");
+    expect(result.mayHaveBroadcast).toBe(true);
+    expect(settleRequests(next)).toHaveLength(0);
+  });
+
+  it("does not resend a payment when a facilitator answers 500 without saying what it did", async () => {
+    const failed = await stub((_request, respond) =>
+      respond(500, {
+        success: false,
+        error: "base_settlement_error: Timed out while waiting for transaction to be confirmed.",
+      }),
+    );
+    const next = await stub((_request, respond) =>
+      respond(200, { success: true, txHash: "0xsecond", outcome: "settled" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [failed.url, next.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const result = await client.settle(mockPayment);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("base_settlement_error");
+    expect(result.mayHaveBroadcast).toBe(true);
+    expect(settleRequests(next)).toHaveLength(0);
+  });
+
+  it("answers an exact retry with the first transaction instead of broadcasting again", async () => {
+    const pending = await stub((_request, respond) =>
+      respond(202, {
+        success: false,
+        txHash: "0xfirst",
+        outcome: "pending",
+        mayHaveBroadcast: true,
+        retryable: false,
+      }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [pending.url],
+      healthcheckMs: 60_000,
+      maxRetries: 1,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const first = await client.settle(mockPayment);
+    const second = await client.settle(mockPayment);
+
+    expect(first.txHash).toBe("0xfirst");
+    expect(second.txHash).toBe("0xfirst");
+    expect(settleRequests(pending)).toHaveLength(1);
+  });
+
+  it("does not fail over when the facilitator never answered the settle request", async () => {
+    const silent = await stub(() => {
+      // Accepts the request and never responds
+    });
+    const next = await stub((_request, respond) =>
+      respond(200, { success: true, txHash: "0xsecond", outcome: "settled" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [silent.url, next.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+      settleTimeout: 100,
+    });
+
+    const result = await client.settle(mockPayment);
+
+    expect(result.success).toBe(false);
+    expect(result.outcome).toBe("unknown");
+    expect(result.mayHaveBroadcast).toBe(true);
+    expect(settleRequests(next)).toHaveLength(0);
+  });
+
+  it("remembers a non-retryable result that carries no hash", async () => {
+    const unknown = await stub((_request, respond) =>
+      respond(202, {
+        success: false,
+        outcome: "unknown",
+        mayHaveBroadcast: true,
+        retryable: false,
+        error: "base_settlement_error: nonce too low",
+      }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [unknown.url],
+      healthcheckMs: 60_000,
+      maxRetries: 1,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const first = await client.settle(mockPayment);
+    const second = await client.settle(mockPayment);
+
+    expect(first.txHash).toBeUndefined();
+    expect(second.outcome).toBe("unknown");
+    expect(settleRequests(unknown)).toHaveLength(1);
+  });
+
+  it("reads the block number the facilitator sends as a string", async () => {
+    const settled = await stub((_request, respond) =>
+      respond(200, {
+        success: true,
+        txHash: "0xfeed",
+        blockNumber: "11",
+        outcome: "settled",
+      }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [settled.url],
+      healthcheckMs: 60_000,
+      maxRetries: 1,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const result = await client.settle(mockPayment);
+
+    expect(result.success).toBe(true);
+    expect(result.blockNumber).toBe(11n);
+  });
+
+  it("still fails over when the facilitator never accepted the connection", async () => {
+    const healthy = await stub((_request, respond) =>
+      respond(200, { success: true, txHash: "0xok", outcome: "settled" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: ["http://127.0.0.1:1", healthy.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 500,
+      settleTimeout: 500,
+    });
+
+    const result = await client.settle(mockPayment);
+
+    expect(result.success).toBe(true);
+    expect(result.txHash).toBe("0xok");
+    expect(settleRequests(healthy)).toHaveLength(1);
+  });
+
+  it("fails over when the facilitator says nothing was broadcast", async () => {
+    const refused = await stub((_request, respond) =>
+      respond(500, {
+        success: false,
+        error: "base_settlement_error: insufficient funds for gas",
+        outcome: "not_broadcast",
+        mayHaveBroadcast: false,
+        retryable: true,
+      }),
+    );
+    const healthy = await stub((_request, respond) =>
+      respond(200, { success: true, txHash: "0xok", outcome: "settled" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [refused.url, healthy.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const result = await client.settle(mockPayment);
+
+    expect(result.success).toBe(true);
+    expect(result.txHash).toBe("0xok");
+  });
+
+  it("returns a rejected payload without asking another facilitator", async () => {
+    const rejected = await stub((_request, respond) =>
+      respond(402, { success: false, error: "verification_failed: nonce_already_used" }),
+    );
+    const next = await stub((_request, respond) =>
+      respond(200, { success: true, txHash: "0xsecond", outcome: "settled" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [rejected.url, next.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const result = await client.settle(mockPayment);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("verification_failed");
+    expect(settleRequests(next)).toHaveLength(0);
   });
 });

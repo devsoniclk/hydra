@@ -7,10 +7,23 @@
  */
 
 import { Hono } from "hono";
-import type { PaymentPayload } from "../facilitator/types.js";
+import type { PaymentPayload, PaymentRequirements } from "../facilitator/types.js";
 
 const FACILITATOR_URL = process.env.FACILITATOR_URL ?? "http://localhost:8402";
 const PORT = parseInt(process.env.PORT ?? "3000", 10);
+
+/**
+ * What this server charges. It goes to the facilitator with every payment, so
+ * the facilitator checks the payer paid this address at least this much: the
+ * payload alone is written by the payer and can name any recipient or amount.
+ */
+const REQUIREMENTS: PaymentRequirements = {
+  scheme: "exact",
+  network: "base",
+  maxAmountRequired: "1000000", // 1 USDC (6 decimals)
+  payTo: process.env.PAY_TO ?? "0xYOUR_RECIPIENT_ADDRESS",
+  asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", // USDC on Base
+};
 
 const app = new Hono();
 
@@ -27,10 +40,7 @@ app.post("/api/complete", async (c) => {
       {
         x402Version: 1,
         paymentRequired: {
-          scheme: "exact",
-          network: "base",
-          amount: "1000000", // 1 USDC (6 decimals)
-          recipient: "0xYOUR_RECIPIENT_ADDRESS",
+          ...REQUIREMENTS,
           description: "AI completion request",
         },
       },
@@ -48,7 +58,7 @@ app.post("/api/complete", async (c) => {
     const verifyResponse = await fetch(`${FACILITATOR_URL}/verify`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ paymentPayload }),
+      body: JSON.stringify({ paymentPayload, paymentRequirements: REQUIREMENTS }),
     });
 
     const verifyResult = (await verifyResponse.json()) as { valid: boolean; reason?: string };
@@ -67,7 +77,7 @@ app.post("/api/complete", async (c) => {
     const settleResponse = await fetch(`${FACILITATOR_URL}/settle`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ paymentPayload }),
+      body: JSON.stringify({ paymentPayload, paymentRequirements: REQUIREMENTS }),
     });
 
     const settleResult = (await settleResponse.json()) as {

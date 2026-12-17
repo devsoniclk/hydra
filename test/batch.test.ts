@@ -1,0 +1,144 @@
+import { describe, it, expect } from "vitest";
+import { BatchSettler } from "../facilitator/batch.js";
+import type { PaymentPayload, SettleResult } from "../facilitator/types.js";
+
+function payment(nonce: string): PaymentPayload {
+  return {
+    x402Version: 1,
+    scheme: "exact",
+    network: "base",
+    payload: {
+      signature: "0xsig",
+      authorization: {
+        from: "0x1111111111111111111111111111111111111111",
+        to: "0x2222222222222222222222222222222222222222",
+        value: "1000",
+        validAfter: "0",
+        validBefore: "9999999999",
+        nonce,
+      },
+    },
+  } as PaymentPayload;
+}
+
+function setup(options: {
+  invalid?: string[];
+  settle?: (payload: PaymentPayload) => Promise<SettleResult>;
+}) {
+  const settled: string[] = [];
+  const marked: string[] = [];
+  const batch = new BatchSettler({
+    batchSize: 100,
+    flushIntervalMs: 60_000,
+    verifyModule: {
+      async verifyPayment(payload) {
+        const nonce = payload.payload.authorization.nonce;
+        return options.invalid?.includes(nonce)
+          ? { valid: false, reason: "invalid_signature" }
+          : { valid: true };
+      },
+    },
+    settleModule: {
+      async settle(payload) {
+        settled.push(payload.payload.authorization.nonce);
+        return options.settle
+          ? options.settle(payload)
+          : { success: true, txHash: `0x${payload.payload.authorization.nonce}`, outcome: "settled" };
+      },
+    },
+    replayGuard: { markNonceUsed: (nonce) => marked.push(nonce) },
+  });
+  return { batch, settled, marked };
+}
+
+describe("BatchSettler", () => {
+  it("needs a verify module", () => {
+    expect(
+      () => new BatchSettler({ settleModule: { settle: async () => ({ success: true }) } } as never),
+    ).toThrow(/verifyModule/);
+  });
+
+  it("tracks pending payments", async () => {
+    const { batch } = setup({});
+    await batch.addPayment(payment("a1"));
+    await batch.addPayment(payment("a2"));
+    expect(batch.pendingCount).toBe(2);
+    batch.destroy();
+  });
+
+  it("does not settle a payment that fails verification", async () => {
+    const { batch, settled, marked } = setup({ invalid: ["bad"] });
+    await batch.addPayment(payment("good"));
+    await batch.addPayment(payment("bad"));
+    const results = await batch.flush();
+
+    expect(settled).toEqual(["good"]);
+    expect(marked).toEqual(["good"]);
+    expect(results[1]).toMatchObject({
+      success: false,
+      outcome: "not_broadcast",
+      error: "verification_failed: invalid_signature",
+    });
+    batch.destroy();
+  });
+
+  it("refuses a second payment with the same nonce in one batch", async () => {
+    const { batch } = setup({});
+    await batch.addPayment(payment("n1"));
+    await expect(batch.addPayment(payment("n1"))).rejects.toThrow("duplicate_nonce_in_batch");
+    expect(batch.pendingCount).toBe(1);
+    batch.destroy();
+  });
+
+  it("keeps the hash and outcome of a transfer that is still pending", async () => {
+    const { batch, marked } = setup({
+      settle: async () => ({
+        success: false,
+        txHash: "0xpending",
+        outcome: "pending",
+        error: "receipt_timeout",
+      }),
+    });
+    await batch.addPayment(payment("p1"));
+    const [result] = await batch.flush();
+
+    expect(result).toMatchObject({ success: false, txHash: "0xpending", outcome: "pending" });
+    expect(marked).toEqual(["p1"]);
+    batch.destroy();
+  });
+
+  it("leaves the nonce free when nothing was broadcast", async () => {
+    const { batch, marked } = setup({
+      settle: async () => ({ success: false, outcome: "not_broadcast", retryable: true, error: "rpc_down" }),
+    });
+    await batch.addPayment(payment("r1"));
+    const [result] = await batch.flush();
+
+    expect(result).toMatchObject({ outcome: "not_broadcast", retryable: true });
+    expect(marked).toEqual([]);
+    batch.destroy();
+  });
+
+  it("treats a settler that throws as possibly sent", async () => {
+    const { batch, marked } = setup({
+      settle: async () => {
+        throw new Error("socket hang up");
+      },
+    });
+    await batch.addPayment(payment("t1"));
+    const [result] = await batch.flush();
+
+    expect(result).toMatchObject({ success: false, outcome: "unknown", retryable: false });
+    expect(marked).toEqual(["t1"]);
+    batch.destroy();
+  });
+
+  it("returns results in the order payments were added", async () => {
+    const { batch } = setup({});
+    for (const nonce of ["o1", "o2", "o3"]) await batch.addPayment(payment(nonce));
+    const results = await batch.flush();
+    expect(results.map((r) => r.index)).toEqual([0, 1, 2]);
+    expect(await batch.flush()).toEqual([]);
+    batch.destroy();
+  });
+});
