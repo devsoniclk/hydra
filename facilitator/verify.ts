@@ -211,7 +211,7 @@ export class VerifyModule {
       }
 
       // 7. Check nonce replay
-      if (this.replayGuard.isNonceUsed(nonce)) {
+      if (this.replayGuard.isAuthorizationUsed(payload)) {
         return { valid: false, reason: "nonce_already_used" };
       }
 

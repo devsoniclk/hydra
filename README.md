@@ -67,7 +67,9 @@ result that has a hash carries it, failures included.
 A facilitator remembers each authorization nonce it broadcast, so the same
 payment sent twice answers with the first attempt's result instead of submitting
 a second transfer, and it turns into `settled` if the receipt has landed in the
-meantime.
+meantime. Nonces are tracked per network and payer, since EIP-3009 only needs a
+nonce to be unique for one payer, and each is kept at least until the
+authorization's `validBefore`.
 
 `FailoverClient` reads this. It moves to the next facilitator only when the
 facilitator says nothing was broadcast, or refuses with a 4xx. A 5xx with no

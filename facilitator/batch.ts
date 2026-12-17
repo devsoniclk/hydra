@@ -9,6 +9,7 @@
 
 import type { PaymentPayload, PaymentRequirements, BatchResult } from "./types.js";
 import type { SettleModule } from "./settle/index.js";
+import { recordAuthorizationUsed, type NonceRecorder } from "./replay-guard.js";
 
 export interface BatchSettlerOptions {
   /** Maximum batch size before auto-flush (default: 10) */
@@ -25,7 +26,7 @@ export interface BatchSettlerOptions {
     ): Promise<{ valid: boolean; reason?: string }>;
   };
   /** Records nonces that may have reached the chain, as /settle does */
-  replayGuard?: { markNonceUsed(nonce: string): void };
+  replayGuard?: NonceRecorder;
   /** Called with the results of a flush the timer started */
   onFlush?: (results: BatchResult[]) => void;
 }
@@ -135,7 +136,7 @@ export class BatchSettler {
       const result = await this.settleModule.settle(item.payload);
 
       if (result.outcome !== "not_broadcast") {
-        this.replayGuard?.markNonceUsed(item.payload.payload.authorization.nonce);
+        recordAuthorizationUsed(this.replayGuard, item.payload);
       }
 
       return {
@@ -150,7 +151,7 @@ export class BatchSettler {
     } catch (error) {
       // The settler threw after verification passed, so the transfer may have
       // been sent. Keep the nonce spent and do not call this safe to retry.
-      this.replayGuard?.markNonceUsed(item.payload.payload.authorization.nonce);
+      recordAuthorizationUsed(this.replayGuard, item.payload);
       return {
         index: item.index,
         success: false,

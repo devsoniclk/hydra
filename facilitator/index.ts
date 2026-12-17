@@ -5,7 +5,8 @@
 export { VerifyModule, checkRequirements } from "./verify.js";
 export { SettleModule, BaseSettler, SolanaSettler } from "./settle/index.js";
 export { ReceiptGenerator } from "./receipts.js";
-export { ReplayGuard } from "./replay-guard.js";
+export { ReplayGuard, replayKey } from "./replay-guard.js";
+export type { NonceRecorder } from "./replay-guard.js";
 export { BatchSettler } from "./batch.js";
 export type {
   PaymentPayload,

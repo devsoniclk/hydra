@@ -7,7 +7,47 @@
  * a load balancer each keep their own, which costs only wasted broadcasts: the
  * token contract rejects a reused EIP-3009 nonce and Solana rejects a
  * transaction it has already seen, so the same payment cannot settle twice.
+ *
+ * Nonces are tracked per authorization (network, payer and nonce), because an
+ * EIP-3009 nonce only has to be unique for one payer: two payers may pick the
+ * same value, and the second payment is still valid on chain.
  */
+
+import type { PaymentPayload } from "./types.js";
+
+/**
+ * The key a payment's nonce is tracked under: network, payer and nonce.
+ * EVM addresses and hex nonces are compared without case; Solana's base58
+ * values are case sensitive and kept as they are.
+ */
+export function replayKey(payload: PaymentPayload): string {
+  const auth = payload.payload.authorization;
+  const evm = payload.network !== "solana";
+  const norm = (value: string) => (evm ? value.toLowerCase() : value);
+  return `${payload.network}:${norm(auth.from)}:${norm(auth.nonce)}`;
+}
+
+/**
+ * What /settle and the batch settler need from a replay guard. A recorder
+ * with only markNonceUsed is still accepted and gets the bare nonce.
+ */
+export interface NonceRecorder {
+  markAuthorizationUsed?(payload: PaymentPayload): void;
+  markNonceUsed?(nonce: string): void;
+}
+
+/** Record that a payment's authorization may have been used on chain */
+export function recordAuthorizationUsed(
+  recorder: NonceRecorder | undefined,
+  payload: PaymentPayload,
+): void {
+  if (!recorder) return;
+  if (recorder.markAuthorizationUsed) {
+    recorder.markAuthorizationUsed(payload);
+  } else {
+    recorder.markNonceUsed?.(payload.payload.authorization.nonce);
+  }
+}
 
 export interface ReplayGuardOptions {
   /** Default TTL in seconds for nonce entries (default: 3600) */
@@ -53,6 +93,25 @@ export class ReplayGuard {
   markNonceUsed(nonce: string, expiryMs?: number): void {
     const expiry = expiryMs ?? Date.now() + this.defaultTtl;
     this.usedNonces.set(nonce, expiry);
+  }
+
+  /**
+   * Check whether this payment's authorization has already been used
+   */
+  isAuthorizationUsed(payload: PaymentPayload): boolean {
+    return this.isNonceUsed(replayKey(payload));
+  }
+
+  /**
+   * Mark this payment's authorization as used
+   *
+   * The entry is kept at least until the authorization's validBefore, so a
+   * payment that may still be accepted on chain is never forgotten early.
+   */
+  markAuthorizationUsed(payload: PaymentPayload): void {
+    const fallback = Date.now() + this.defaultTtl;
+    const validBefore = ReplayGuard.parseTimestampMs(payload.payload.authorization.validBefore);
+    this.markNonceUsed(replayKey(payload), Math.max(fallback, validBefore ?? 0));
   }
 
   /**
