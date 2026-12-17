@@ -151,6 +151,13 @@ async function readJsonBody(c: Context): Promise<JsonBody> {
   return { ok: true, body: body as Record<string, unknown> };
 }
 
+/** The parts of the server that a test can replace */
+export interface AppDependencies {
+  verifyModule: VerifyLike;
+  settleEndpoint: { handle(body: unknown): Promise<SettleResponse> };
+  receiptGenerator: Pick<ReceiptGenerator, "generateHeader">;
+}
+
 /**
  * Build the HTTP app around the modules it answers from
  */
