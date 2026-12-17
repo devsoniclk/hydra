@@ -8,6 +8,8 @@ import { pathToFileURL } from "node:url";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { logger } from "hono/logger";
+import { bodyLimit } from "hono/body-limit";
+import type { Context } from "hono";
 import { VerifyModule } from "./verify.js";
 import { SettleModule } from "./settle/index.js";
 import { SettleEndpoint, type SettleResponse, type VerifyLike } from "./settle-endpoint.js";
@@ -72,6 +74,18 @@ export function parseReceiptTimeout(raw: string | undefined): number {
   return Number(raw);
 }
 
+/** Read MAX_BODY_BYTES, refusing anything that is not a positive whole number */
+export function parseMaxBodyBytes(raw: string | undefined): number {
+  if (raw === undefined || raw === "") return DEFAULT_MAX_BODY_BYTES;
+  if (!/^\d+$/.test(raw) || Number(raw) <= 0) {
+    throw new Error(`MAX_BODY_BYTES must be a positive number of bytes, got "${raw}"`);
+  }
+  return Number(raw);
+}
+
+/** A batch of a few hundred payments fits comfortably; anything bigger is refused */
+export const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
+
 const SETTLER_KEY = (() => {
   try {
     return parseSettlerKey(process.env.SETTLER_KEY ?? "");
@@ -92,7 +106,50 @@ const RECEIPT_TIMEOUT_MS = (() => {
   }
 })();
 
+const MAX_BODY_BYTES = (() => {
+  try {
+    return parseMaxBodyBytes(process.env.MAX_BODY_BYTES);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  }
+})();
+
 const startTime = Date.now();
+
+/** Options for createApp that do not replace a module */
+export interface AppOptions {
+  /** Largest request body /verify and /settle accept, in bytes */
+  maxBodyBytes?: number;
+}
+
+type JsonBody =
+  | { ok: true; body: Record<string, unknown> }
+  | { ok: false; reason: "invalid_json" | "payload_too_large" };
+
+/**
+ * Read the request body as a JSON object
+ *
+ * A malformed body used to throw inside the route and come back as a 500
+ * server_error, which tells the caller to retry rather than fix the request.
+ * A body sent without Content-Length is measured while it is read, so the
+ * size limit can also surface here.
+ */
+async function readJsonBody(c: Context): Promise<JsonBody> {
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch (error) {
+    if (error instanceof Error && error.name === "BodyLimitError") {
+      return { ok: false, reason: "payload_too_large" };
+    }
+    return { ok: false, reason: "invalid_json" };
+  }
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    return { ok: false, reason: "invalid_json" };
+  }
+  return { ok: true, body: body as Record<string, unknown> };
+}
 
 /** The parts of the server that a test can replace */
 export interface AppDependencies {
@@ -104,12 +161,26 @@ export interface AppDependencies {
 /**
  * Build the HTTP app around the modules it answers from
  */
-export function createApp(deps: AppDependencies): Hono {
+export function createApp(deps: AppDependencies, options: AppOptions = {}): Hono {
   const app = new Hono();
+  const maxSize = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  const tooLarge = (c: Context) => c.json({ error: "payload_too_large", maxBytes: maxSize }, 413);
 
   // Middleware
   app.use("*", cors());
   app.use("*", logger());
+
+  // A payment request is a few kilobytes. Without a cap the whole body was
+  // buffered and parsed whatever its size.
+  for (const path of ["/verify", "/settle"]) {
+    app.use(
+      path,
+      bodyLimit({
+        maxSize,
+        onError: tooLarge,
+      }),
+    );
+  }
 
   // Health check
   app.get("/health", (c) => {
@@ -123,7 +194,13 @@ export function createApp(deps: AppDependencies): Hono {
   // Verify endpoint
   app.post("/verify", async (c) => {
     try {
-      const body = await c.req.json<PaymentRequest>();
+      const read = await readJsonBody(c);
+      if (!read.ok) {
+        return read.reason === "payload_too_large"
+          ? tooLarge(c)
+          : c.json({ valid: false, reason: "invalid_json" }, 400);
+      }
+      const body = read.body as unknown as PaymentRequest;
 
       if (!body.paymentPayload) {
         return c.json({ valid: false, reason: "missing_payment_payload" }, 400);
@@ -148,8 +225,14 @@ export function createApp(deps: AppDependencies): Hono {
   // Settle endpoint
   app.post("/settle", async (c) => {
     try {
-      const body = await c.req.json<PaymentRequest>();
-      const response = await deps.settleEndpoint.handle(body);
+      const read = await readJsonBody(c);
+      if (!read.ok) {
+        return read.reason === "payload_too_large"
+          ? tooLarge(c)
+          : c.json({ success: false, error: "invalid_json" }, 400);
+      }
+
+      const response = await deps.settleEndpoint.handle(read.body);
 
       if (response.header) {
         c.header("X-PAYMENT-RESPONSE", response.header);
@@ -203,7 +286,7 @@ const settleEndpoint = new SettleEndpoint({
   replayGuard,
 });
 
-const app = createApp({ verifyModule, settleEndpoint, receiptGenerator });
+const app = createApp({ verifyModule, settleEndpoint, receiptGenerator }, { maxBodyBytes: MAX_BODY_BYTES });
 
 // Start server
 const server = {
@@ -222,6 +305,7 @@ if (REDIS_URL) {
   );
 }
 console.log(`  Receipt wait: ${RECEIPT_TIMEOUT_MS}ms`);
+console.log(`  Body limit: ${MAX_BODY_BYTES} bytes`);
 
 export { app };
 export default server;

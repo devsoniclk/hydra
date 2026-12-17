@@ -104,6 +104,8 @@ pending when `RECEIPT_TIMEOUT_MS` runs out.
 
 Both take `{ paymentPayload, paymentRequirements }`. Send `paymentRequirements` (`scheme`, `network`, `maxAmountRequired`, `payTo`, optional `asset`) from the resource server: it is the only part that says who must be paid and how much, and Hydra rejects a payment that goes elsewhere (`recipient_mismatch`) or pays less (`insufficient_amount`). Without it Hydra checks only that the payload is consistent, so the resource server has to compare `to` and `value` itself.
 
+A body that is not a JSON object gets `400` with `invalid_json`, and one over `MAX_BODY_BYTES` gets `413`, so a caller can tell a request it must fix from a server error worth retrying.
+
 `GET /health` — uptime + version check for load balancers and the failover client.
 
 ## Config
@@ -115,6 +117,7 @@ Both take `{ paymentPayload, paymentRequirements }`. Send `paymentRequirements` 
 | `SETTLER_KEY` | required | Private key for settlement |
 | `SOLANA_RPC_URL` | — | Solana RPC. Settling Solana payments is off until it is set; verify falls back to the public mainnet RPC |
 | `RECEIPT_TIMEOUT_MS` | `30000` | How long `/settle` waits for a receipt before answering `202` with the hash |
+| `MAX_BODY_BYTES` | `262144` | Largest request body `/verify` and `/settle` accept; bigger ones get `413` |
 
 The startup log shows only the scheme and host of each RPC URL, because hosted
 providers put the API key in the URL.
