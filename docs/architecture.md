@@ -38,6 +38,14 @@ allows only one USDC `TransferChecked` plus ComputeBudget instructions, matches
 it with the authorization, checks on chain that the destination token account
 belongs to the recipient, and simulates it.
 
+On **Casper** (`facilitator/settle/casper.ts`), the payload carries an EIP-712
+signed CEP-18 `transfer_with_authorization`. Hydra checks its shape (hex, the
+signature's algorithm tag against the payer's public key, addresses, whole
+motes), then asks the Casper x402 facilitator the operator configured, which
+verifies the signature against the resource server's requirements. Casper
+refuses payments without requirements, and is off entirely until
+`CASPER_FACILITATOR_URL` is set.
+
 Verify never marks a nonce as used, so a verify followed by a settle works.
 
 ## Settle (`facilitator/settle-endpoint.ts`, `facilitator/settle/`)
@@ -49,6 +57,11 @@ which routes it by network:
   waits for the receipt.
 - `SolanaSettler` sends the payer's transaction and polls its status. It needs
   no key of its own.
+- `CasperFacilitator` forwards the payment, with the resource server's
+  requirements, to the Casper facilitator's `/settle`, which submits the deploy
+  and pays its gas. Only `success: true` with a deploy hash is settled; any
+  other answer after the request left is `unknown`, because the deploy may
+  already be on chain.
 
 Every result says where the attempt got to (`outcome`): `settled`, `pending`,
 `reverted`, `not_broadcast` or `unknown`. Anything other than `not_broadcast`

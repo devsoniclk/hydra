@@ -1,0 +1,17 @@
+{
+  "x402Version": 1,
+  "scheme": "exact",
+  "network": "casper:casper",
+  "payload": {
+    "signature": "01bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "publicKey": "015c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+    "authorization": {
+      "from": "00a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "to": "009f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f",
+      "value": "2500000000",
+      "validAfter": "1700000000",
+      "validBefore": "9999999999",
+      "nonce": "00000000000000000000000000000000000000000000000000000000000000c5"
+    }
+  }
+}
