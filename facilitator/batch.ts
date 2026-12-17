@@ -9,7 +9,7 @@
 
 import type { PaymentPayload, PaymentRequirements, BatchResult } from "./types.js";
 import type { SettleModule } from "./settle/index.js";
-import { recordAuthorizationUsed, type NonceRecorder } from "./replay-guard.js";
+import { recordAuthorizationUsed, replayKey, type NonceRecorder } from "./replay-guard.js";
 
 export interface BatchSettlerOptions {
   /** Maximum batch size before auto-flush (default: 10) */
@@ -27,7 +27,11 @@ export interface BatchSettlerOptions {
   };
   /** Records nonces that may have reached the chain, as /settle does */
   replayGuard?: NonceRecorder;
-  /** Called with the results of a flush the timer started */
+  /**
+   * Called with the results of every flush the settler starts itself, when the
+   * timer fires or a batch fills up. A flush you call directly returns its
+   * results instead.
+   */
   onFlush?: (results: BatchResult[]) => void;
 }
 
@@ -35,6 +39,7 @@ interface PendingPayment {
   payload: PaymentPayload;
   requirements?: PaymentRequirements;
   index: number;
+  key: string;
 }
 
 export class BatchSettler {
@@ -47,6 +52,8 @@ export class BatchSettler {
   private onFlush?: BatchSettlerOptions["onFlush"];
   private flushTimer: ReturnType<typeof setInterval> | null = null;
   private nextIndex = 0;
+  /** Payments queued or still settling, by network, payer and nonce */
+  private readonly active = new Set<string>();
 
   constructor(options: BatchSettlerOptions) {
     if (!options.verifyModule) {
@@ -62,9 +69,7 @@ export class BatchSettler {
     // Auto-flush on interval
     this.flushTimer = setInterval(() => {
       if (this.pending.length > 0) {
-        this.flush()
-          .then((results) => this.onFlush?.(results))
-          .catch(console.error);
+        void this.autoFlush();
       }
     }, this.flushIntervalMs);
 
@@ -78,22 +83,35 @@ export class BatchSettler {
    *
    * Pass the resource server's requirements so the payment is checked against
    * who must be paid and how much. Auto-flushes if batch size is reached.
-   * Throws if a payment with the same nonce is already waiting.
+   * Throws if the same payer's nonce on the same network is already waiting or
+   * still being settled, so one authorization is never broadcast twice.
+   * When the batch fills up, its results go to onFlush.
    */
   async addPayment(payload: PaymentPayload, requirements?: PaymentRequirements): Promise<number> {
-    const nonce = payload.payload.authorization.nonce;
-    if (this.pending.some((item) => item.payload.payload.authorization.nonce === nonce)) {
+    const key = replayKey(payload);
+    if (this.active.has(key)) {
       throw new Error("duplicate_nonce_in_batch");
     }
 
     const index = this.nextIndex++;
-    this.pending.push({ payload, requirements, index });
+    this.active.add(key);
+    this.pending.push({ payload, requirements, index, key });
 
     if (this.pending.length >= this.batchSize) {
-      await this.flush();
+      await this.autoFlush();
     }
 
     return index;
+  }
+
+  /** A flush the settler started itself; its results go to onFlush */
+  private async autoFlush(): Promise<void> {
+    try {
+      const results = await this.flush();
+      this.onFlush?.(results);
+    } catch (error) {
+      console.error(error);
+    }
   }
 
   /**
@@ -111,6 +129,14 @@ export class BatchSettler {
   }
 
   private async settleOne(item: PendingPayment): Promise<BatchResult> {
+    try {
+      return await this.verifyAndSettle(item);
+    } finally {
+      this.active.delete(item.key);
+    }
+  }
+
+  private async verifyAndSettle(item: PendingPayment): Promise<BatchResult> {
     try {
       const verification = await this.verifyModule.verifyPayment(item.payload, item.requirements);
       if (!verification.valid) {
@@ -177,6 +203,7 @@ export class BatchSettler {
       clearInterval(this.flushTimer);
       this.flushTimer = null;
     }
+    for (const item of this.pending) this.active.delete(item.key);
     this.pending = [];
   }
 }
