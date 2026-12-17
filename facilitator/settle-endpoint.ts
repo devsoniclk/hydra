@@ -15,6 +15,7 @@ import type {
   VerifyResult,
 } from "./types.js";
 import type { ReceiptGenerator } from "./receipts.js";
+import { recordAuthorizationUsed, type NonceRecorder } from "./replay-guard.js";
 
 /** The part of VerifyModule this endpoint needs */
 export interface VerifyLike {
@@ -42,7 +43,7 @@ export interface SettleEndpointOptions {
    * Verification does not mark it, so a retry after a pre-broadcast failure is
    * still possible.
    */
-  replayGuard?: { markNonceUsed(nonce: string): void };
+  replayGuard?: NonceRecorder;
   /** How long a broadcast result is remembered per authorization. Default 1 hour. */
   recordTtlMs?: number;
   /** Clock, for tests */
@@ -73,7 +74,7 @@ export class SettleEndpoint {
   private readonly verifyModule: VerifyLike;
   private readonly settleModule: SettleLike;
   private readonly receiptGenerator: Pick<ReceiptGenerator, "generateHeader">;
-  private readonly replayGuard?: { markNonceUsed(nonce: string): void };
+  private readonly replayGuard?: NonceRecorder;
   private readonly recordTtlMs: number;
   private readonly now: () => number;
   private readonly records = new Map<string, SettleRecord>();
@@ -156,7 +157,7 @@ export class SettleEndpoint {
       // failure that proves nothing was sent leaves it free, which is what
       // makes retryable: true true.
       if (result.outcome !== "not_broadcast") {
-        this.replayGuard?.markNonceUsed(paymentPayload.payload.authorization.nonce);
+        recordAuthorizationUsed(this.replayGuard, paymentPayload);
       }
 
       return this.respond(result, key, paymentPayload);
