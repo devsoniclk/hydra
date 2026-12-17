@@ -1,22 +1,26 @@
 /**
- * Casper settlement for x402 payments
+ * Casper payments for x402
  *
- * Handles wCSPR (CEP-18) transfers on the Casper Network.
+ * Handles wCSPR (CEP-18) payments on the Casper Network by delegating to a
+ * Casper x402 facilitator, which checks the payer's EIP-712 signature, builds
+ * the `transfer_with_authorization` deploy and pays its gas. Hydra talks to it
+ * over plain HTTP, so it needs no Casper SDK.
  *
- * Unlike Base (where the facilitator submits an EIP-3009 transaction itself)
- * or Solana (where it forwards a pre-signed transaction), Casper settlement is
- * delegated to a Casper x402 facilitator, which owns the deploy construction
- * and CEP-18 `transfer_from` execution. That keeps Hydra dependency-free for
- * Casper: settlement is a plain HTTP call, no Casper SDK required.
- *
- * The default endpoint is the public hosted facilitator at
- * https://x402-facilitator.cspr.cloud, overridable via `CASPER_FACILITATOR_URL`.
+ * Casper is off unless an operator names that facilitator, with
+ * `CASPER_FACILITATOR_URL` or the `facilitatorUrl` option: Hydra never forwards
+ * payments to a third-party service on its own. The facilitator speaks x402 v2,
+ * so Hydra's v1 payload is re-wrapped, and the resource server's
+ * `paymentRequirements` (never the payer's own numbers) are what it is checked
+ * against.
  */
 
-import type { PaymentPayload, SettleResult, AcceptanceProof } from "../types.js";
-
-/** Default hosted Casper x402 facilitator (public, no auth required) */
-export const DEFAULT_CASPER_FACILITATOR_URL = "https://x402-facilitator.cspr.cloud";
+import type {
+  AcceptanceProof,
+  PaymentPayload,
+  PaymentRequirements,
+  SettleResult,
+  VerifyResult,
+} from "../types.js";
 
 /** CAIP-2 network id for Casper mainnet */
 export const CASPER_MAINNET = "casper:casper";
@@ -37,7 +41,7 @@ export const CASPER_NETWORKS = [
   "casper-testnet",
 ] as const;
 
-/** wCSPR is a CEP-18 token with 9 decimals — the base unit is the mote */
+/** wCSPR is a CEP-18 token with 9 decimals; the base unit is the mote */
 export const WCSPR_DECIMALS = 9;
 
 /** 1 CSPR = 10^9 motes */
@@ -60,7 +64,7 @@ export function toCaip2Network(network: string): string {
  *
  * Amounts crossing the facilitator boundary are always integer mote strings.
  * Anything fractional, signed, or non-numeric is rejected rather than
- * truncated — silently rounding a payment amount is never acceptable.
+ * truncated: silently rounding a payment amount is never acceptable.
  */
 export function parseMotes(value: string): bigint {
   if (typeof value !== "string" || value.trim() === "") {
@@ -130,177 +134,294 @@ function throwInvalid(reason: string): never {
   throw new Error(`invalid_casper_amount: ${reason}`);
 }
 
-/** Response shape returned by the Casper x402 facilitator `/settle` endpoint */
-interface CasperFacilitatorSettleResponse {
-  success?: boolean;
-  transaction?: string;
-  txHash?: string;
-  deployHash?: string;
-  blockHeight?: number | string;
-  network?: string;
-  payer?: string;
-  errorReason?: string;
-  error?: string;
+/** Casper account hash or hash address: `00` or `01`, then 32 bytes of hex */
+const CASPER_ADDRESS = /^(00|01)[0-9a-fA-F]{64}$/;
+
+/** Casper public key: `01` + 32-byte ed25519 key, or `02` + 33-byte secp256k1 key */
+const CASPER_PUBLIC_KEY = /^(01[0-9a-fA-F]{64}|02[0-9a-fA-F]{66})$/;
+
+/** 65-byte signature: the key's algorithm tag (`01`/`02`), then 64 bytes */
+const CASPER_SIGNATURE = /^(01|02)[0-9a-fA-F]{128}$/;
+
+/** 32-byte nonce, and a CEP-18 contract package hash, as plain hex */
+const HEX_32 = /^[0-9a-fA-F]{64}$/;
+
+const DECIMAL = /^\d+$/;
+
+/**
+ * Check what Hydra can check locally before asking the facilitator
+ *
+ * Shapes only: the signature itself is verified by the facilitator, against
+ * the EIP-712 domain of the token named in the requirements. Returns the
+ * reason the payment falls short, or undefined.
+ */
+export function checkCasperPayment(
+  payload: PaymentPayload,
+  requirements: PaymentRequirements,
+  pinnedAsset?: string,
+): string | undefined {
+  if (payload.scheme !== "exact") return "unsupported_casper_scheme";
+
+  const asset = requirements.asset;
+  if (typeof asset !== "string" || !HEX_32.test(asset)) return "invalid_casper_asset";
+  if (pinnedAsset && asset.toLowerCase() !== pinnedAsset.toLowerCase()) return "unsupported_asset";
+
+  const { signature, publicKey, authorization } = payload.payload;
+  if (typeof signature !== "string" || !CASPER_SIGNATURE.test(signature)) {
+    return "invalid_casper_signature";
+  }
+  if (typeof publicKey !== "string" || !CASPER_PUBLIC_KEY.test(publicKey)) {
+    return "invalid_casper_public_key";
+  }
+  // The tag says which algorithm signed; it has to be the key's.
+  if (signature.slice(0, 2) !== publicKey.slice(0, 2)) return "invalid_casper_signature";
+
+  const { from, to, value, validAfter, validBefore, nonce } = authorization;
+  if (!CASPER_ADDRESS.test(from) || !CASPER_ADDRESS.test(to)) return "invalid_casper_address";
+  if (typeof nonce !== "string" || !HEX_32.test(nonce)) return "invalid_casper_nonce";
+  try {
+    parseMotes(value);
+  } catch {
+    return "invalid_casper_amount";
+  }
+  if (!DECIMAL.test(validAfter ?? "") || !DECIMAL.test(validBefore ?? "")) {
+    return "invalid_validity_window";
+  }
+
+  return undefined;
 }
 
-export interface CasperSettlerOptions {
-  /** Casper x402 facilitator base URL */
+/**
+ * The x402 v2 request the facilitator expects
+ *
+ * `accepted` is built from the resource server's requirements, and only the
+ * signed authorization fields are forwarded.
+ */
+function toFacilitatorRequest(payload: PaymentPayload, requirements: PaymentRequirements) {
+  const accepted: Record<string, unknown> = {
+    scheme: requirements.scheme,
+    network: toCaip2Network(requirements.network),
+    amount: requirements.maxAmountRequired,
+    asset: requirements.asset,
+    payTo: requirements.payTo,
+  };
+  if (requirements.maxTimeoutSeconds !== undefined) {
+    accepted.maxTimeoutSeconds = requirements.maxTimeoutSeconds;
+  }
+  if (requirements.extra !== undefined) accepted.extra = requirements.extra;
+
+  const { signature, publicKey, authorization } = payload.payload;
+  const { from, to, value, validAfter, validBefore, nonce } = authorization;
+
+  return {
+    paymentPayload: {
+      x402Version: 2,
+      accepted,
+      payload: {
+        signature,
+        publicKey,
+        authorization: { from, to, value, validAfter, validBefore, nonce },
+      },
+    },
+    paymentRequirements: accepted,
+  };
+}
+
+export interface CasperFacilitatorOptions {
+  /**
+   * Casper x402 facilitator base URL. Casper is off when neither this nor
+   * CASPER_FACILITATOR_URL is set.
+   */
   facilitatorUrl?: string;
-  /** CAIP-2 network id, e.g. "casper:casper" or "casper:casper-test" */
-  network?: string;
-  /** wCSPR (CEP-18) contract hash used for settlement, if pinned */
+  /**
+   * Access token, sent as the Authorization header. CSPR.cloud's hosted
+   * facilitator requires one. Defaults to CASPER_FACILITATOR_API_KEY.
+   */
+  apiKey?: string;
+  /**
+   * wCSPR (CEP-18) contract package hash. When set, requirements naming any
+   * other asset are refused. Defaults to CASPER_WCSPR_CONTRACT.
+   */
   assetContractHash?: string;
-  /** Request timeout in milliseconds */
+  /** Request timeout in milliseconds; settle waits for the deploy. Default 30s. */
   timeoutMs?: number;
   /** Injectable fetch implementation (tests, proxies, custom agents) */
   fetchImpl?: typeof fetch;
 }
 
-export class CasperSettler {
-  private facilitatorUrl: string;
-  private network: string;
-  private assetContractHash?: string;
-  private timeoutMs: number;
-  private fetchImpl: typeof fetch;
+/**
+ * Build the Casper facilitator client the operator configured, or null when
+ * Casper is off
+ */
+export function resolveCasperFacilitator(
+  options: CasperFacilitatorOptions = {},
+): CasperFacilitator | null {
+  const facilitatorUrl = options.facilitatorUrl ?? process.env.CASPER_FACILITATOR_URL;
+  if (!facilitatorUrl) return null;
+  return new CasperFacilitator({ ...options, facilitatorUrl });
+}
 
-  constructor(options: CasperSettlerOptions = {}) {
-    this.facilitatorUrl = (
-      options.facilitatorUrl ??
-      process.env.CASPER_FACILITATOR_URL ??
-      DEFAULT_CASPER_FACILITATOR_URL
-    ).replace(/\/+$/, "");
-    this.network = toCaip2Network(
-      options.network ?? process.env.CASPER_NETWORK ?? CASPER_MAINNET,
-    );
+/** A reply from the facilitator: its HTTP status and parsed JSON body, if any */
+interface FacilitatorReply {
+  status: number;
+  body: Record<string, unknown>;
+}
+
+/**
+ * Client for a Casper x402 facilitator's /verify and /settle
+ */
+export class CasperFacilitator {
+  private readonly facilitatorUrl: string;
+  private readonly apiKey?: string;
+  private readonly assetContractHash?: string;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: CasperFacilitatorOptions & { facilitatorUrl: string }) {
+    this.facilitatorUrl = options.facilitatorUrl.replace(/\/+$/, "");
+    this.apiKey = options.apiKey ?? process.env.CASPER_FACILITATOR_API_KEY;
     this.assetContractHash = options.assetContractHash ?? process.env.CASPER_WCSPR_CONTRACT;
-    this.timeoutMs = options.timeoutMs ?? 15_000;
+    this.timeoutMs = options.timeoutMs ?? 30_000;
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
-  /** Base URL of the Casper facilitator this settler talks to */
+  /** Base URL of the Casper facilitator this client talks to */
   get endpoint(): string {
     return this.facilitatorUrl;
   }
 
-  /** Canonical CAIP-2 network id this settler is configured for */
-  get networkId(): string {
-    return this.network;
+  /**
+   * Verify a payment with the facilitator, which checks the signature, the
+   * validity window and the payment against the requirements
+   */
+  async verify(payload: PaymentPayload, requirements: PaymentRequirements): Promise<VerifyResult> {
+    const problem = checkCasperPayment(payload, requirements, this.assetContractHash);
+    if (problem) return { valid: false, reason: problem };
+
+    let reply: FacilitatorReply;
+    try {
+      reply = await this.post("/verify", toFacilitatorRequest(payload, requirements));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "request_failed";
+      return { valid: false, reason: `casper_verification_error: ${message}` };
+    }
+
+    if (!isSuccess(reply.status) || reply.body.isValid !== true) {
+      const reason =
+        typeof reply.body.invalidReason === "string" ? reply.body.invalidReason : `http_${reply.status}`;
+      return { valid: false, reason: `casper_verification_failed: ${reason}` };
+    }
+
+    return { valid: true };
   }
 
   /**
-   * Settle a payment on Casper.
+   * Settle a payment through the facilitator
    *
-   * 1. Validate the payload is a Casper `exact` payment with a signature
-   * 2. Validate the amount is exact integer motes
-   * 3. Forward the x402 envelope to the Casper facilitator `/settle`
-   * 4. Map the facilitator response onto Hydra's SettleResult + AcceptanceProof
+   * Only a reply with `success: true` and a deploy hash counts as settled.
+   * Anything else after the request was sent may already have put a deploy
+   * on chain, so it is reported as `unknown` (or `pending` with a hash),
+   * never as `not_broadcast`.
    */
-  async settle(payload: PaymentPayload): Promise<SettleResult> {
-    try {
-      if (!isCasperNetwork(payload.network)) {
-        return { success: false, error: `unsupported_network: ${payload.network}` };
-      }
-
-      if (payload.scheme !== "exact") {
-        return { success: false, error: `unsupported_casper_scheme: ${payload.scheme}` };
-      }
-
-      const { authorization, signature } = payload.payload;
-
-      if (!authorization || !signature) {
-        return { success: false, error: "missing_casper_authorization" };
-      }
-
-      const { from, to, value, nonce } = authorization;
-
-      // Casper signatures are 64-byte ed25519/secp256k1 signatures with a
-      // 1-byte algorithm tag, hex-encoded (130 chars).
-      if (signature.length < 128) {
-        return { success: false, error: "invalid_casper_signature" };
-      }
-
-      // Exact mote arithmetic. Sub-mote precision throws rather than rounding.
-      const motes = parseMotes(value);
-
-      const response = await this.post("/settle", {
-        x402Version: payload.x402Version,
-        paymentPayload: payload,
-        paymentRequirements: {
-          scheme: "exact",
-          network: toCaip2Network(payload.network),
-          maxAmountRequired: motes.toString(),
-          payTo: to,
-          asset: this.assetContractHash,
-        },
-      });
-
-      const settled = response.success !== false && !response.errorReason && !response.error;
-
-      if (!settled) {
-        return {
-          success: false,
-          error: `casper_settlement_failed: ${response.errorReason ?? response.error ?? "unknown_error"}`,
-        };
-      }
-
-      const txHash = response.transaction ?? response.txHash ?? response.deployHash;
-
-      if (!txHash) {
-        return { success: false, error: "casper_settlement_failed: missing_deploy_hash" };
-      }
-
-      const proof: AcceptanceProof = {
-        transaction: txHash,
-        network: toCaip2Network(payload.network),
-        payer: response.payer ?? from,
-        payee: to,
-        amount: motes.toString(),
-        timestamp: Math.floor(Date.now() / 1000),
-      };
-
-      return {
-        success: true,
-        txHash,
-        blockNumber: BigInt(response.blockHeight ?? 0),
-        proof,
-      };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "settlement_failed";
-      return {
-        success: false,
-        error: `casper_settlement_error: ${message}`,
-      };
+  async settle(payload: PaymentPayload, requirements?: PaymentRequirements): Promise<SettleResult> {
+    if (!requirements) {
+      return notBroadcast("casper_settlement_error: missing_payment_requirements");
     }
+    const problem = checkCasperPayment(payload, requirements, this.assetContractHash);
+    if (problem) return notBroadcast(`casper_settlement_error: ${problem}`);
+
+    let reply: FacilitatorReply;
+    try {
+      reply = await this.post("/settle", toFacilitatorRequest(payload, requirements));
+    } catch (error) {
+      // A timeout or a lost reply: the facilitator may still be settling.
+      const message = error instanceof Error ? error.message : "request_failed";
+      return mayHaveBroadcast(undefined, `casper_settlement_unknown: ${message}`);
+    }
+
+    // An authorization refusal comes from the gateway before any settlement
+    // logic runs.
+    if (reply.status === 401 || reply.status === 403) {
+      return notBroadcast(`casper_settlement_error: facilitator refused the request (http_${reply.status})`);
+    }
+
+    const { body } = reply;
+    const txHash =
+      typeof body.transaction === "string" && body.transaction !== "" ? body.transaction : undefined;
+
+    if (!isSuccess(reply.status) || body.success !== true || !txHash) {
+      const reason = typeof body.errorReason === "string" ? body.errorReason : `http_${reply.status}`;
+      return mayHaveBroadcast(txHash, `casper_settlement_failed: ${reason}`);
+    }
+
+    const { from, to, value } = payload.payload.authorization;
+    const proof: AcceptanceProof = {
+      transaction: txHash,
+      network: toCaip2Network(payload.network),
+      payer: from,
+      payee: to,
+      amount: value,
+      timestamp: Math.floor(Date.now() / 1000),
+    };
+
+    return {
+      success: true,
+      txHash,
+      proof,
+      outcome: "settled",
+      mayHaveBroadcast: false,
+      retryable: false,
+    };
   }
 
-  /** POST a JSON body to the Casper facilitator with a bounded timeout */
-  private async post(
-    path: string,
-    body: unknown,
-  ): Promise<CasperFacilitatorSettleResponse> {
+  /** POST a JSON body to the facilitator, bounded by the timeout, body included */
+  private async post(path: string, body: unknown): Promise<FacilitatorReply> {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeoutMs);
 
     try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (this.apiKey) headers.Authorization = this.apiKey;
+
       const response = await this.fetchImpl(`${this.facilitatorUrl}${path}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(body),
         signal: controller.signal,
       });
+      const text = await response.text();
 
-      const data = (await response.json()) as CasperFacilitatorSettleResponse;
-
-      if (!response.ok) {
-        return {
-          success: false,
-          errorReason: data?.errorReason ?? data?.error ?? `http_${response.status}`,
-        };
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = undefined;
       }
 
-      return data;
+      const record =
+        typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
+      return { status: response.status, body: record };
     } finally {
       clearTimeout(timeoutId);
     }
   }
+}
+
+function isSuccess(status: number): boolean {
+  return status >= 200 && status < 300;
+}
+
+function notBroadcast(error: string): SettleResult {
+  return { success: false, error, outcome: "not_broadcast", mayHaveBroadcast: false, retryable: true };
+}
+
+function mayHaveBroadcast(txHash: string | undefined, error: string): SettleResult {
+  return {
+    success: false,
+    txHash,
+    error,
+    outcome: txHash ? "pending" : "unknown",
+    mayHaveBroadcast: true,
+    retryable: false,
+  };
 }

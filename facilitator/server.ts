@@ -82,9 +82,7 @@ const SETTLER_KEY = (() => {
 })();
 const REDIS_URL = process.env.REDIS_URL ?? "";
 const SOLANA_RPC_URL = process.env.SOLANA_RPC_URL ?? "";
-const CASPER_FACILITATOR_URL =
-  process.env.CASPER_FACILITATOR_URL ?? "https://x402-facilitator.cspr.cloud";
-const CASPER_NETWORK = process.env.CASPER_NETWORK ?? "casper:casper";
+const CASPER_FACILITATOR_URL = process.env.CASPER_FACILITATOR_URL ?? "";
 const LOG_LEVEL = process.env.LOG_LEVEL ?? "info";
 const RECEIPT_TIMEOUT_MS = (() => {
   try {
@@ -195,10 +193,6 @@ const settleModule = new SettleModule({
   settlerKey: SETTLER_KEY || undefined,
   receiptTimeoutMs: RECEIPT_TIMEOUT_MS,
   solana: SOLANA_RPC_URL ? { rpcUrl: SOLANA_RPC_URL } : undefined,
-  casper: {
-    facilitatorUrl: CASPER_FACILITATOR_URL,
-    network: CASPER_NETWORK,
-  },
 });
 
 const receiptGenerator = new ReceiptGenerator();
@@ -222,7 +216,13 @@ console.log(`Hydra facilitator starting on port ${PORT}`);
 console.log(`  RPC URL: ${describeUrl(RPC_URL)}`);
 console.log(`  Settler: ${SETTLER_KEY ? "configured" : "not configured (verify-only mode)"}`);
 console.log(`  Solana: ${SOLANA_RPC_URL ? `settling via ${describeUrl(SOLANA_RPC_URL)}` : "not configured (set SOLANA_RPC_URL to settle)"}`);
-console.log(`  Casper:  ${CASPER_FACILITATOR_URL} (${CASPER_NETWORK})`);
+console.log(
+  `  Casper: ${
+    CASPER_FACILITATOR_URL
+      ? `via ${describeUrl(CASPER_FACILITATOR_URL)}${process.env.CASPER_FACILITATOR_API_KEY ? "" : " (no CASPER_FACILITATOR_API_KEY set)"}`
+      : "off (set CASPER_FACILITATOR_URL to verify and settle Casper payments)"
+  }`,
+);
 console.log("  Nonces: in memory, per instance");
 if (REDIS_URL) {
   console.warn(

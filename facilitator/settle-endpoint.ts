@@ -26,7 +26,7 @@ export interface VerifyLike {
 
 /** The part of SettleModule this endpoint needs */
 export interface SettleLike {
-  settle(payload: PaymentPayload): Promise<SettleResult>;
+  settle(payload: PaymentPayload, requirements?: PaymentRequirements): Promise<SettleResult>;
   checkSettlement?(
     network: string,
     txHash: string,
@@ -150,7 +150,7 @@ export class SettleEndpoint {
         };
       }
 
-      const result = await this.settleModule.settle(paymentPayload);
+      const result = await this.settleModule.settle(paymentPayload, requirements);
 
       // The nonce is spent once the transfer may have left this facilitator. A
       // failure that proves nothing was sent leaves it free, which is what

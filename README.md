@@ -31,7 +31,6 @@ const client = new FailoverClient({
   facilitators: [
     "http://localhost:8402",           // yours
     "https://backup.example.com",      // friend's
-    "https://x402-facilitator.cspr.cloud", // Casper (public, hosted)
     "https://public-facilitator.x402.org",  // fallback
   ],
   healthcheckMs: 15_000,
@@ -97,33 +96,49 @@ simulation. `/settle` does the same checks, sends the transaction and waits for
 it to be confirmed, answering `202` with the transaction id if it is still
 pending when `RECEIPT_TIMEOUT_MS` runs out.
 
-## Casper settlement
+## Casper payments
 
-Casper settles wCSPR (a CEP-18 token, 9 decimals — the base unit is the mote) by
-delegating deploy construction to a Casper x402 facilitator over plain HTTP, so
-Hydra needs no Casper SDK dependency. The public hosted facilitator at
-`https://x402-facilitator.cspr.cloud` is free to point at and requires no auth,
-so a Casper-settling Hydra instance works out of the box:
+Casper payments (wCSPR, a CEP-18 token with 9 decimals; the base unit is the
+mote) are verified and settled by a Casper x402 facilitator that you choose,
+such as CSPR.cloud's hosted one. Hydra checks the payload locally, then calls
+the facilitator over plain HTTP, so it needs no Casper SDK. The facilitator
+checks the payer's EIP-712 signature, submits the `transfer_with_authorization`
+deploy and pays its gas.
+
+Casper is off until you set `CASPER_FACILITATOR_URL`; until then Hydra refuses
+Casper payments (`casper_not_configured`) and forwards nothing. CSPR.cloud
+requires an access token, which Hydra sends as the `Authorization` header:
 
 ```bash
-PORT=8402 \
 CASPER_FACILITATOR_URL=https://x402-facilitator.cspr.cloud \
-CASPER_NETWORK=casper:casper \
+CASPER_FACILITATOR_API_KEY=your-cspr-cloud-token \
 npm start
 ```
 
-Payloads use the CAIP-2 network ids `casper:casper` (mainnet) and
-`casper:casper-test` (testnet); the short aliases `casper` and `casper-testnet`
-are accepted and normalised. Amounts are exact integer motes — sub-mote
-precision raises `invalid_casper_amount` rather than being silently truncated.
+Casper needs `paymentRequirements` on both `/verify` and `/settle`, and Hydra
+refuses without them (`missing_payment_requirements`): they are what the
+facilitator checks the payment against. Besides `payTo` and
+`maxAmountRequired`, they must carry `asset`, the token's CEP-18 contract
+package hash (64 hex characters), and `extra: { name, version }`, the token's
+EIP-712 domain. Set `CASPER_WCSPR_CONTRACT` to refuse any other asset.
 
-```typescript
-import { CasperSettler } from "hydra/facilitator";
+The payload carries:
 
-const settler = new CasperSettler({ network: "casper:casper" });
-const result = await settler.settle(paymentPayload);
-// → { success: true, txHash: "<deploy hash>", proof: { ... } }
-```
+- `payload.signature`: the 65-byte signature, hex, starting with the key's algorithm tag (`01` ed25519, `02` secp256k1)
+- `payload.publicKey`: the payer's public key, hex, with the same tag
+- `authorization.from` / `authorization.to`: account hashes, `00` followed by 64 hex characters
+- `authorization.value`: whole motes; sub-mote amounts are refused, never rounded
+- `authorization.nonce`: 32 bytes of hex, no `0x`
+
+Networks are the CAIP-2 ids `casper:casper` (mainnet) and `casper:casper-test`
+(testnet); the aliases `casper` and `casper-testnet` are accepted. The
+facilitator speaks x402 v2, so Hydra re-wraps the payment for it.
+
+A settle counts as settled only when the facilitator answers `success: true`
+with a deploy hash. Any other answer after the request went out, a timeout
+included, is `unknown` (or `pending` when there is a hash), because the deploy
+may already be on chain. Only an authorization refusal (`401`/`403`) is
+`not_broadcast`.
 
 ## API endpoints
 
@@ -143,9 +158,9 @@ Both take `{ paymentPayload, paymentRequirements }`. Send `paymentRequirements` 
 | `RPC_URL` | `https://mainnet.base.org` | EVM RPC |
 | `SETTLER_KEY` | required | Private key for settlement |
 | `SOLANA_RPC_URL` | — | Solana RPC. Settling Solana payments is off until it is set; verify falls back to the public mainnet RPC |
-| `CASPER_FACILITATOR_URL` | `https://x402-facilitator.cspr.cloud` | Casper x402 facilitator base URL |
-| `CASPER_NETWORK` | `casper:casper` | Casper CAIP-2 network id |
-| `CASPER_WCSPR_CONTRACT` | — | wCSPR CEP-18 contract hash (optional, pins the settlement asset) |
+| `CASPER_FACILITATOR_URL` | — | Casper x402 facilitator. Casper payments are refused until it is set |
+| `CASPER_FACILITATOR_API_KEY` | — | Access token for that facilitator, sent as the `Authorization` header. CSPR.cloud requires one |
+| `CASPER_WCSPR_CONTRACT` | — | CEP-18 contract package hash. When set, Casper requirements naming any other asset are refused |
 | `RECEIPT_TIMEOUT_MS` | `30000` | How long `/settle` waits for a receipt before answering `202` with the hash |
 
 The startup log shows only the scheme and host of each RPC URL, because hosted
@@ -164,7 +179,7 @@ matters.
 ## What's not done yet
 
 A shared nonce store, so instances can answer each other's retries.
-Additional EVM chains (Optimism, Arbitrum). The core Base + Solana flows and
+Additional EVM chains (Optimism, Arbitrum). The core Base, Solana and Casper flows and
 batched settlement (`BatchSettler`) are implemented and tested.
 
 ## License
