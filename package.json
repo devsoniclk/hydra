@@ -3,10 +3,24 @@
   "version": "0.1.0",
   "description": "Self-hostable x402 facilitator + multi-facilitator failover",
   "type": "module",
-  "main": "dist/index.js",
-  "bin": {
-    "hydra": "dist/cli.js"
+  "main": "dist/client/index.js",
+  "types": "dist/client/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
+    "./facilitator": {
+      "types": "./dist/facilitator/index.d.ts",
+      "default": "./dist/facilitator/index.js"
+    }
   },
+  "files": [
+    "dist/client",
+    "dist/facilitator",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "build": "tsc",
     "dev": "tsx watch facilitator/server.ts",
@@ -20,11 +34,8 @@
   "dependencies": {
     "@hono/node-server": "^2.1.11",
     "@solana/web3.js": "^1.95.0",
-    "commander": "^12.1.0",
     "hono": "^4.6.0",
-    "ioredis": "^5.4.1",
-    "viem": "^2.21.0",
-    "yaml": "^2.6.0"
+    "viem": "^2.21.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
