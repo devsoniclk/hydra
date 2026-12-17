@@ -32,6 +32,15 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Check the package entry points
+        run: |
+          node --input-type=module -e '
+            const client = await import("hydra");
+            const facilitator = await import("hydra/facilitator");
+            if (typeof client.FailoverClient !== "function") throw new Error("hydra has no FailoverClient");
+            if (typeof facilitator.VerifyModule !== "function") throw new Error("hydra/facilitator has no VerifyModule");
+          '
+
       - name: Run test suite
         run: npm test
 

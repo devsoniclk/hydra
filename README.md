@@ -24,7 +24,9 @@ Implements the full x402 verify + settle flow for Base/USDC (EIP-3009) and Solan
 ## Failover client
 
 ```typescript
-// Not published to npm. From a clone, import it directly:
+// Not published to npm. From a clone, import it directly, or after
+// `npm run build` install the clone as a dependency and import "hydra"
+// (the facilitator modules are at "hydra/facilitator"):
 import { FailoverClient } from "./client/index.js";
 
 const client = new FailoverClient({
