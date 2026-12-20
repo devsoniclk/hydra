@@ -145,3 +145,9 @@ batched settlement (`BatchSettler`) are implemented and tested.
 ## License
 
 MIT
+
+## Tests
+
+```bash
+npm test
+```
