@@ -14,6 +14,7 @@
 import { EventEmitter } from "events";
 import type {
   PaymentPayload,
+  PaymentRequirements,
   SettleResult,
   VerifyResult,
   FailoverConfig,
@@ -31,6 +32,7 @@ interface FacilitatorState {
 
 interface SettleRecord {
   result: SettleResult;
+  payload: PaymentPayload;
   expiresAt: number;
 }
 
@@ -117,19 +119,35 @@ export class FailoverClient extends EventEmitter {
   /**
    * Settle a payment with failover
    *
+   * Pass the resource server's requirements so the facilitator checks that
+   * the payment goes to its payTo and covers its price. Without them the
+   * facilitator only checks that the payload is consistent, and the payer
+   * chooses the recipient and the amount.
+   *
    * Fails over only when the facilitator reports that nothing was broadcast.
    * A transfer that may already be on chain is returned to the caller with its
    * hash instead of being posted to another facilitator.
    */
-  async settle(payload: PaymentPayload): Promise<SettleResult> {
+  async settle(
+    payload: PaymentPayload,
+    requirements?: PaymentRequirements,
+  ): Promise<SettleResult> {
     const key = authorizationKey(payload);
     const known = key ? this.lookupSettle(key) : undefined;
 
     if (known) {
+      // The first result is answered without asking a facilitator again, so
+      // the requirements are checked here, or a payment made for one price or
+      // payee would be reported as settled for another.
+      const unmet = requirements ? unmetRequirement(known.payload, requirements) : undefined;
+      if (unmet) {
+        return { success: false, error: `verification_failed: ${unmet}` };
+      }
+
       // An exact retry of a payment that already settled or is pending. Sending
       // it again cannot produce a second charge, but it can hide the first
       // transfer, so the first result stands.
-      return known;
+      return known.result;
     }
 
     const errors: string[] = [];
@@ -153,11 +171,12 @@ export class FailoverClient extends EventEmitter {
         const { status, result } = await this.settleWithFacilitator(
           facilitator.url,
           payload,
+          requirements,
         );
 
         if (result.success) {
           this.markSuccess(facilitator.url);
-          this.rememberSettle(key, result);
+          this.rememberSettle(key, payload, result);
           return result;
         }
 
@@ -181,7 +200,7 @@ export class FailoverClient extends EventEmitter {
             mayHaveBroadcast: true,
             retryable: false,
           };
-          this.rememberSettle(key, unconfirmed);
+          this.rememberSettle(key, payload, unconfirmed);
           return unconfirmed;
         }
       } catch (error) {
@@ -199,7 +218,7 @@ export class FailoverClient extends EventEmitter {
             mayHaveBroadcast: true,
             retryable: false,
           };
-          this.rememberSettle(key, result);
+          this.rememberSettle(key, payload, result);
           return result;
         }
 
@@ -219,8 +238,14 @@ export class FailoverClient extends EventEmitter {
 
   /**
    * Verify a payment with failover
+   *
+   * Pass the resource server's requirements to have the payee and the price
+   * checked, as for settle.
    */
-  async verify(payload: PaymentPayload): Promise<VerifyResult> {
+  async verify(
+    payload: PaymentPayload,
+    requirements?: PaymentRequirements,
+  ): Promise<VerifyResult> {
     const tried = new Set<string>();
     const maxAttempts = Math.min(this.maxRetries, this.facilitators.size);
 
@@ -235,7 +260,7 @@ export class FailoverClient extends EventEmitter {
       tried.add(facilitator.url);
 
       try {
-        const result = await this.verifyWithFacilitator(facilitator.url, payload);
+        const result = await this.verifyWithFacilitator(facilitator.url, payload, requirements);
         this.markSuccess(facilitator.url);
         return result;
       } catch (error) {
@@ -259,6 +284,7 @@ export class FailoverClient extends EventEmitter {
   private async settleWithFacilitator(
     facilitatorUrl: string,
     payload: PaymentPayload,
+    requirements: PaymentRequirements | undefined,
   ): Promise<{ status: number; result: SettleResult }> {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.settleTimeout);
@@ -267,7 +293,7 @@ export class FailoverClient extends EventEmitter {
       const response = await fetch(`${facilitatorUrl}/settle`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ paymentPayload: payload }),
+        body: JSON.stringify({ paymentPayload: payload, paymentRequirements: requirements }),
         signal: controller.signal,
       });
 
@@ -296,6 +322,7 @@ export class FailoverClient extends EventEmitter {
   private async verifyWithFacilitator(
     facilitatorUrl: string,
     payload: PaymentPayload,
+    requirements: PaymentRequirements | undefined,
   ): Promise<VerifyResult> {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
@@ -304,7 +331,7 @@ export class FailoverClient extends EventEmitter {
       const response = await fetch(`${facilitatorUrl}/verify`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ paymentPayload: payload }),
+        body: JSON.stringify({ paymentPayload: payload, paymentRequirements: requirements }),
         signal: controller.signal,
       });
 
@@ -321,7 +348,11 @@ export class FailoverClient extends EventEmitter {
    * A result counts even without a hash: an unknown outcome that may have
    * broadcast is exactly what a later call must not post again.
    */
-  private rememberSettle(key: string | undefined, result: SettleResult): void {
+  private rememberSettle(
+    key: string | undefined,
+    payload: PaymentPayload,
+    result: SettleResult,
+  ): void {
     if (!key || !mustNotResend(result)) return;
 
     const now = Date.now();
@@ -331,6 +362,7 @@ export class FailoverClient extends EventEmitter {
 
     this.settleRecords.set(key, {
       result,
+      payload,
       expiresAt: now + SETTLE_RECORD_TTL_MS,
     });
   }
@@ -338,7 +370,7 @@ export class FailoverClient extends EventEmitter {
   /**
    * Look up a remembered result for this authorization
    */
-  private lookupSettle(key: string): SettleResult | undefined {
+  private lookupSettle(key: string): SettleRecord | undefined {
     const record = this.settleRecords.get(key);
     if (!record) return undefined;
 
@@ -347,7 +379,7 @@ export class FailoverClient extends EventEmitter {
       return undefined;
     }
 
-    return record.result;
+    return record;
   }
 
   /**
@@ -460,6 +492,37 @@ function authorizationKey(payload: PaymentPayload): string | undefined {
   const auth = payload.payload?.authorization;
   if (!auth?.nonce || !auth.from) return undefined;
   return `${payload.network}:${auth.from.toLowerCase()}:${auth.nonce.toLowerCase()}`;
+}
+
+/**
+ * Name the first requirement a payment does not meet, or undefined
+ *
+ * Covers what decides who is paid and how much. The facilitator applies the
+ * full check, including the asset, before anything is broadcast; this is for
+ * results the client answers from memory.
+ */
+function unmetRequirement(
+  payload: PaymentPayload,
+  requirements: PaymentRequirements,
+): string | undefined {
+  const { to, value } = payload.payload.authorization;
+
+  if (requirements.scheme !== payload.scheme) return "scheme_mismatch";
+  if (requirements.network !== payload.network) return "network_mismatch";
+
+  // EVM addresses are case-insensitive hex; Solana's base58 is not.
+  const sameRecipient =
+    payload.network === "solana"
+      ? to === requirements.payTo
+      : String(to).toLowerCase() === String(requirements.payTo).toLowerCase();
+  if (!requirements.payTo || !sameRecipient) return "recipient_mismatch";
+
+  const amount = String(value);
+  const price = String(requirements.maxAmountRequired);
+  if (!/^\d+$/.test(amount) || !/^\d+$/.test(price)) return "invalid_amount";
+  if (BigInt(amount) < BigInt(price)) return "insufficient_amount";
+
+  return undefined;
 }
 
 /**

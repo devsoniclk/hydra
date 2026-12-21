@@ -44,8 +44,14 @@ client.on("failover", ({ from, to, error }) => {
   console.log(`failover: ${from} → ${to}`);
 });
 
-const result = await client.settle(paymentPayload);
+// paymentRequirements is what this resource server charges: scheme, network,
+// maxAmountRequired, payTo and optionally asset
+const result = await client.settle(paymentPayload, paymentRequirements);
 ```
+
+Pass your `paymentRequirements` to `settle` and `verify`, as with the HTTP API
+below: without them the facilitator cannot tell whether the payment goes to you
+or covers your price.
 
 The router runs health checks on all configured facilitators and maintains a circuit breaker per endpoint. Failed facilitators get removed from rotation and retried after `circuitBreakerDurationMs`.
 
