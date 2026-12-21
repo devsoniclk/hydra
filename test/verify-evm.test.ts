@@ -132,6 +132,22 @@ describe("VerifyModule EVM signature checks", () => {
     expect(result.reason).toMatch(/^insufficient_balance/);
   });
 
+  it("reads validAfter in seconds, as the contract does", async () => {
+    // A millisecond timestamp for a minute ago is, to the contract, a time
+    // tens of thousands of years from now: the transfer would always revert.
+    const payment = await signedPayment(payer, { validAfter: String(Date.now() - 60_000) });
+
+    const result = await verifier().verifyPayment(payment);
+    expect(result).toEqual({ valid: false, reason: "authorization_not_yet_valid" });
+  });
+
+  it("accepts a validBefore the contract reads as far in the future", async () => {
+    const payment = await signedPayment(payer, { validBefore: String(Date.now() + 60_000) });
+
+    const result = await verifier().verifyPayment(payment);
+    expect(result).toEqual({ valid: true });
+  });
+
   it("rejects a nonce that is not 32 bytes", async () => {
     const payment = await signedPayment();
     payment.payload.authorization.nonce = "0x01";
