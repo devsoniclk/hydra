@@ -180,15 +180,19 @@ export class FailoverClient extends EventEmitter {
           return result;
         }
 
+        // A rejected payload is the payer's problem, not the facilitator's:
+        // sending it somewhere else would be rejected the same way. The
+        // facilitator answered correctly, so it is not counted as a failure;
+        // otherwise three bad payments opened its circuit breaker and took a
+        // healthy facilitator out of rotation.
+        if (result.error?.includes("verification_failed")) {
+          this.markSuccess(facilitator.url);
+          return result;
+        }
+
         const reason = result.error ?? `settle_failed (HTTP ${status})`;
         errors.push(`${facilitator.url}: ${reason}`);
         this.markFailure(facilitator.url, reason);
-
-        // A rejected payload is the payer's problem, not the facilitator's:
-        // sending it somewhere else would be rejected the same way.
-        if (result.error?.includes("verification_failed")) {
-          return result;
-        }
 
         if (mayHaveBroadcast(result, status)) {
           // Say so on the result the caller receives, even when the facilitator
