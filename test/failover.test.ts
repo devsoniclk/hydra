@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { createServer, type Server } from "node:http";
 import { FailoverClient } from "../client/failover.js";
-import type { PaymentPayload } from "../facilitator/types.js";
+import type { PaymentPayload, PaymentRequirements } from "../facilitator/types.js";
 
 // Mock payment payload
 const mockPayment: PaymentPayload = {
@@ -390,6 +390,67 @@ describe("FailoverClient settlement safety", () => {
 
     expect(result.success).toBe(true);
     expect(result.txHash).toBe("0xok");
+  });
+
+  const requirements: PaymentRequirements = {
+    scheme: "exact",
+    network: "base",
+    maxAmountRequired: "1000000",
+    payTo: mockPayment.payload.authorization.to,
+  };
+
+  it("sends the resource server's requirements with settle and verify", async () => {
+    const facilitator = await stub((request, respond) =>
+      request.path === "/verify"
+        ? respond(200, { valid: true })
+        : respond(200, { success: true, txHash: "0xfirst", outcome: "settled" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [facilitator.url],
+      healthcheckMs: 60_000,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    await client.verify(mockPayment, requirements);
+    await client.settle(mockPayment, requirements);
+
+    const sent = facilitator.requests.filter((request) => request.path !== "/health");
+    expect(sent.map((request) => request.path)).toEqual(["/verify", "/settle"]);
+    for (const request of sent) {
+      expect(request.body).toEqual({ paymentPayload: mockPayment, paymentRequirements: requirements });
+    }
+  });
+
+  it("does not report a remembered payment as settled for requirements it does not meet", async () => {
+    const facilitator = await stub((_request, respond) =>
+      respond(200, { success: true, txHash: "0xfirst", outcome: "settled" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [facilitator.url],
+      healthcheckMs: 60_000,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const first = await client.settle(mockPayment, requirements);
+    expect(first.success).toBe(true);
+
+    const otherPayee = await client.settle(mockPayment, {
+      ...requirements,
+      payTo: "0x9999999999999999999999999999999999999999",
+    });
+    expect(otherPayee).toEqual({ success: false, error: "verification_failed: recipient_mismatch" });
+
+    const higherPrice = await client.settle(mockPayment, { ...requirements, maxAmountRequired: "2000000" });
+    expect(higherPrice).toEqual({ success: false, error: "verification_failed: insufficient_amount" });
+
+    const retry = await client.settle(mockPayment, requirements);
+    expect(retry.success).toBe(true);
+    expect(retry.txHash).toBe("0xfirst");
+    expect(settleRequests(facilitator)).toHaveLength(1);
   });
 
   it("returns a rejected payload without asking another facilitator", async () => {
