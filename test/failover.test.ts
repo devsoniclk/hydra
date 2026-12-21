@@ -475,4 +475,37 @@ describe("FailoverClient settlement safety", () => {
     expect(result.error).toContain("verification_failed");
     expect(settleRequests(next)).toHaveLength(0);
   });
+  it("does not take a facilitator out of rotation for rejecting bad payments", async () => {
+    const facilitator = await stub((_request, respond) =>
+      respond(402, { success: false, error: "verification_failed: authorization_expired" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [facilitator.url],
+      healthcheckMs: 60_000,
+      maxRetries: 1,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const failovers: unknown[] = [];
+    client.on("failover", (event) => failovers.push(event));
+
+    for (let i = 0; i < 3; i++) {
+      const result = await client.settle({
+        ...mockPayment,
+        payload: {
+          ...mockPayment.payload,
+          authorization: {
+            ...mockPayment.payload.authorization,
+            nonce: "0x" + "00".repeat(31) + String(10 + i),
+          },
+        },
+      });
+      expect(result.error).toContain("verification_failed");
+    }
+
+    expect(client.getHealthyFacilitators()).toEqual([facilitator.url]);
+    expect(failovers).toHaveLength(0);
+  });
 });
