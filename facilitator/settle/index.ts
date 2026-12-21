@@ -36,7 +36,10 @@ export class SettleModule {
 
     // Initialize Base settler if key is available
     if (options.base || settlerKey) {
+      // Spread first so the rest of the Base options, such as injected
+      // clients, reach the settler instead of being dropped.
       this.baseSettler = new BaseSettler({
+        ...options.base,
         rpcUrl: options.base?.rpcUrl ?? rpcUrl,
         privateKey: options.base?.privateKey ?? settlerKey!,
         receiptTimeoutMs: options.receiptTimeoutMs ?? options.base?.receiptTimeoutMs,
