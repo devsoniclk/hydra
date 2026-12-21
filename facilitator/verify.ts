@@ -263,6 +263,20 @@ export class VerifyModule {
       if (!BYTES32.test(nonce)) {
         return { valid: false, reason: "invalid_nonce" };
       }
+
+      // The contract reads both bounds as unix seconds and accepts only
+      // validAfter < block time < validBefore. The shared check above guesses
+      // that a large number is milliseconds, so validAfter "1700000000000"
+      // passed it while the contract read it as a time thousands of years
+      // away, and the payment verified but could never settle.
+      const nowSeconds = BigInt(Math.floor(Date.now() / 1000));
+      if (BigInt(after) > nowSeconds) {
+        return { valid: false, reason: "authorization_not_yet_valid" };
+      }
+      if (BigInt(validBefore) <= nowSeconds) {
+        return { valid: false, reason: "authorization_expired" };
+      }
+
       if (!/^0x[0-9a-fA-F]+$/.test(signature)) {
         return { valid: false, reason: "invalid_signature_format" };
       }
