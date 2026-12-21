@@ -33,7 +33,6 @@
   "license": "MIT",
   "dependencies": {
     "@hono/node-server": "^2.1.11",
-    "@solana/web3.js": "^1.95.0",
     "hono": "^4.6.0",
     "viem": "^2.21.0"
   },
