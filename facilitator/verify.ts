@@ -148,6 +148,17 @@ export class VerifyModule {
   }
 
   /**
+   * Compare a payload with the resource server's requirements, using the mint
+   * this module accepts on Solana
+   */
+  checkRequirements(
+    payload: PaymentPayload,
+    requirements: PaymentRequirements,
+  ): string | undefined {
+    return checkRequirements(payload, requirements, this.solanaMint);
+  }
+
+  /**
    * Verify a payment payload
    *
    * Pass the resource server's requirements to check that the payment goes to

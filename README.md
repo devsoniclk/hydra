@@ -69,7 +69,10 @@ payment sent twice answers with the first attempt's result instead of submitting
 a second transfer, and it turns into `settled` if the receipt has landed in the
 meantime. Nonces are tracked per network and payer, since EIP-3009 only needs a
 nonce to be unique for one payer, and each is kept at least until the
-authorization's `validBefore`.
+authorization's `validBefore`. A repeat is still checked against the
+`paymentRequirements` it comes with, and refused with `402` when the payment
+does not meet them, so a payment made to one resource server is never reported
+as settled to another.
 
 `FailoverClient` reads this. It moves to the next facilitator only when the
 facilitator says nothing was broadcast, or refuses with a 4xx. A 5xx with no

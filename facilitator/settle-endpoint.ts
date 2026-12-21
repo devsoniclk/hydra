@@ -16,6 +16,7 @@ import type {
 } from "./types.js";
 import type { ReceiptGenerator } from "./receipts.js";
 import { recordAuthorizationUsed, type NonceRecorder } from "./replay-guard.js";
+import { checkRequirements } from "./verify.js";
 
 /** The part of VerifyModule this endpoint needs */
 export interface VerifyLike {
@@ -23,6 +24,15 @@ export interface VerifyLike {
     payload: PaymentPayload,
     requirements?: PaymentRequirements,
   ): Promise<VerifyResult>;
+  /**
+   * Compare a payload with the resource server's requirements, without the
+   * chain. Used for repeats, which are answered without verifying again.
+   * Defaults to checkRequirements with mainnet USDC.
+   */
+  checkRequirements?(
+    payload: PaymentPayload,
+    requirements: PaymentRequirements,
+  ): string | undefined;
 }
 
 /** The part of SettleModule this endpoint needs */
@@ -111,7 +121,7 @@ export class SettleEndpoint {
     const key = authorizationKey(paymentPayload);
     const running = key ? this.inFlight.get(key) : undefined;
     if (running && sameAuthorization(running.payload, paymentPayload)) {
-      return running.promise;
+      return this.refuseUnmet(paymentPayload, request?.paymentRequirements) ?? running.promise;
     }
 
     const promise = this.process(paymentPayload, key, request?.paymentRequirements);
@@ -136,6 +146,8 @@ export class SettleEndpoint {
       // reusing the nonce falls through to verification, which rejects it,
       // rather than being handed the first payment's result and proof.
       if (known && sameAuthorization(known.payload, paymentPayload)) {
+        const refused = this.refuseUnmet(paymentPayload, requirements);
+        if (refused) return refused;
         return this.respond(await this.refresh(known), key, known.payload);
       }
 
@@ -168,6 +180,31 @@ export class SettleEndpoint {
         body: { success: false, error: `server_error: ${message}` },
       };
     }
+  }
+
+  /**
+   * Refuse a repeat whose requirements the payment does not meet
+   *
+   * A repeat is answered from the first attempt without verifying again, so
+   * without this a payment already settled for one resource server came back
+   * as settled for any other server that was handed the same payload, even
+   * one with a different payTo or a higher price.
+   */
+  private refuseUnmet(
+    payload: PaymentPayload,
+    requirements: PaymentRequirements | undefined,
+  ): SettleResponse | undefined {
+    if (!requirements) return undefined;
+
+    const mismatch = this.verifyModule.checkRequirements
+      ? this.verifyModule.checkRequirements(payload, requirements)
+      : checkRequirements(payload, requirements);
+    if (!mismatch) return undefined;
+
+    return {
+      status: 402,
+      body: { success: false, error: `verification_failed: ${mismatch}` },
+    };
   }
 
   /**

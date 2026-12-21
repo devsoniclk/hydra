@@ -259,6 +259,64 @@ describe("SettleEndpoint", () => {
     expect(b.body.txHash).toBe(a.body.txHash);
   });
 
+  it("does not hand a settled payment to a server it does not pay", async () => {
+    const { endpoint, calls } = endpointWith({});
+    const requirements = {
+      scheme: "exact" as const,
+      network: "base",
+      maxAmountRequired: "1000000",
+      payTo: payment.payload.authorization.to,
+    };
+
+    const first = await endpoint.handle({ paymentPayload: payment, paymentRequirements: requirements });
+    expect(first.status).toBe(200);
+
+    const otherPayee = await endpoint.handle({
+      paymentPayload: payment,
+      paymentRequirements: { ...requirements, payTo: "0x9999999999999999999999999999999999999999" },
+    });
+    expect(otherPayee.status).toBe(402);
+    expect(otherPayee.body.error).toBe("verification_failed: recipient_mismatch");
+    expect(otherPayee.header).toBeUndefined();
+
+    const higherPrice = await endpoint.handle({
+      paymentPayload: payment,
+      paymentRequirements: { ...requirements, maxAmountRequired: "5000000" },
+    });
+    expect(higherPrice.status).toBe(402);
+    expect(higherPrice.body.error).toBe("verification_failed: insufficient_amount");
+
+    const sameServer = await endpoint.handle({ paymentPayload: payment, paymentRequirements: requirements });
+    expect(sameServer.status).toBe(200);
+    expect(calls.settle).toBe(1);
+  });
+
+  it("checks the requirements of a repeat that arrives while the first is settling", async () => {
+    let release: (r: SettleResult) => void = () => {};
+    const { endpoint, calls } = endpointWith({
+      settle: () => new Promise<SettleResult>((resolve) => (release = resolve)),
+    });
+
+    const first = endpoint.handle({ paymentPayload: payment });
+    const second = endpoint.handle({
+      paymentPayload: payment,
+      paymentRequirements: {
+        scheme: "exact",
+        network: "base",
+        maxAmountRequired: "1000000",
+        payTo: "0x9999999999999999999999999999999999999999",
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    release({ success: true, txHash: "0xabc", blockNumber: 7n, outcome: "settled" });
+
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(402);
+    expect(b.body.error).toBe("verification_failed: recipient_mismatch");
+    expect(calls.settle).toBe(1);
+  });
+
   it("re-checks a pending transfer and reports it settled once it lands", async () => {
     const { endpoint, calls } = endpointWith({
       settle: async () => pendingResult,
