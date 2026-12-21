@@ -1,5 +1,7 @@
 import { describe, it, expect } from "vitest";
-import type { PublicClient } from "viem";
+import { type PublicClient, createWalletClient, custom } from "viem";
+import { base } from "viem/chains";
+import { privateKeyToAccount } from "viem/accounts";
 import { BaseSettler, type BaseWalletClient } from "../facilitator/settle/base.js";
 import { SettleEndpoint } from "../facilitator/settle-endpoint.js";
 import { ReceiptGenerator } from "../facilitator/receipts.js";
@@ -443,5 +445,98 @@ describe("POST /settle", () => {
     const header = response.headers.get("X-PAYMENT-RESPONSE");
     expect(header).toBeTruthy();
     expect(new ReceiptGenerator().decodeHeader(header!).transaction).toBe("0xfeed");
+  });
+});
+
+describe("BaseSettler with viem's own submission errors", () => {
+  /**
+   * A real wallet client over a scripted node, so the error reaching the
+   * settler is wrapped exactly as viem wraps it in production.
+   */
+  function settlerOverNode(node: {
+    estimateGas?: () => unknown;
+    sendRawTransaction?: () => unknown;
+  }): BaseSettler {
+    const provider = {
+      async request({ method }: { method: string }) {
+        switch (method) {
+          case "eth_chainId":
+            return "0x2105";
+          case "eth_estimateGas":
+            return node.estimateGas ? node.estimateGas() : "0x5208";
+          case "eth_getTransactionCount":
+            return "0x1";
+          case "eth_getBlockByNumber":
+            return { baseFeePerGas: "0x1", number: "0x1" };
+          case "eth_maxPriorityFeePerGas":
+            return "0x1";
+          case "eth_sendRawTransaction":
+            return node.sendRawTransaction ? node.sendRawTransaction() : HASH;
+          default:
+            throw new Error(`unexpected call: ${method}`);
+        }
+      },
+    };
+    const walletClient = createWalletClient({
+      account: privateKeyToAccount(PRIVATE_KEY),
+      chain: base,
+      transport: custom(provider, { retryCount: 0 }),
+    }) as unknown as BaseWalletClient;
+
+    return new BaseSettler({
+      privateKey: PRIVATE_KEY,
+      walletClient,
+      publicClient: {} as PublicClient,
+      receiptTimeoutMs: 25,
+    });
+  }
+
+  it("treats a revert during gas estimation as never broadcast", async () => {
+    const settler = settlerOverNode({
+      estimateGas: () => {
+        const error = new Error("execution reverted: FiatTokenV2: authorization is expired");
+        (error as Error & { code: number }).code = 3;
+        throw error;
+      },
+    });
+
+    const result = await settler.settle(payment);
+
+    expect(result.success).toBe(false);
+    expect(result.txHash).toBeUndefined();
+    expect(result.outcome).toBe("not_broadcast");
+    expect(result.mayHaveBroadcast).toBe(false);
+    expect(result.retryable).toBe(true);
+  });
+
+  it("treats a revert with no reason during gas estimation as never broadcast", async () => {
+    const settler = settlerOverNode({
+      estimateGas: () => {
+        const error = new Error("execution reverted");
+        (error as Error & { code: number }).code = -32000;
+        throw error;
+      },
+    });
+
+    const result = await settler.settle(payment);
+
+    expect(result.outcome).toBe("not_broadcast");
+    expect(result.retryable).toBe(true);
+  });
+
+  it("still treats a node refusing the broadcast itself as possibly sent", async () => {
+    const settler = settlerOverNode({
+      sendRawTransaction: () => {
+        const error = new Error("already known");
+        (error as Error & { code: number }).code = -32000;
+        throw error;
+      },
+    });
+
+    const result = await settler.settle(payment);
+
+    expect(result.outcome).toBe("unknown");
+    expect(result.mayHaveBroadcast).toBe(true);
+    expect(result.retryable).toBe(false);
   });
 });
