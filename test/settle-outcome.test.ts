@@ -3,6 +3,7 @@ import { type PublicClient, createWalletClient, custom } from "viem";
 import { base } from "viem/chains";
 import { privateKeyToAccount } from "viem/accounts";
 import { BaseSettler, type BaseWalletClient } from "../facilitator/settle/base.js";
+import { SettleModule } from "../facilitator/settle/index.js";
 import { SettleEndpoint } from "../facilitator/settle-endpoint.js";
 import { ReceiptGenerator } from "../facilitator/receipts.js";
 import { createApp, parseSettlerKey } from "../facilitator/server.js";
@@ -164,6 +165,34 @@ describe("BaseSettler settlement outcome", () => {
 
     expect(status.outcome).toBe("settled");
     expect(status.blockNumber).toBe(77n);
+  });
+});
+
+describe("SettleModule", () => {
+  it("passes the Base options it is given on to the settler", async () => {
+    let writes = 0;
+    const module = new SettleModule({
+      base: {
+        privateKey: PRIVATE_KEY,
+        // Nothing listens here: reaching it means the injected clients were ignored
+        rpcUrl: "http://127.0.0.1:1",
+        walletClient: {
+          writeContract: async () => {
+            writes++;
+            return HASH;
+          },
+        } as unknown as BaseWalletClient,
+        publicClient: {
+          waitForTransactionReceipt: async () => ({ status: "success", blockNumber: 5n }),
+        } as unknown as PublicClient,
+      },
+    });
+
+    const result = await module.settle(payment);
+
+    expect(writes).toBe(1);
+    expect(result.success).toBe(true);
+    expect(result.txHash).toBe(HASH);
   });
 });
 
