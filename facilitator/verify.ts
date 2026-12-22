@@ -202,6 +202,13 @@ export class VerifyModule {
         return { valid: false, reason: "incomplete_authorization" };
       }
 
+      // Addresses and nonces are text on every network. A number or an object
+      // here used to surface as "verification_error: value.toLowerCase is not
+      // a function" from deep inside the replay check.
+      if (typeof from !== "string" || typeof to !== "string" || typeof nonce !== "string") {
+        return { valid: false, reason: "invalid_authorization" };
+      }
+
       // 4b. Check the payment against what the resource server asked for
       if (requirements) {
         const mismatch = checkRequirements(payload, requirements, this.solanaMint);

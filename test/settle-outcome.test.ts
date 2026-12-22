@@ -7,6 +7,7 @@ import { SettleModule } from "../facilitator/settle/index.js";
 import { SettleEndpoint } from "../facilitator/settle-endpoint.js";
 import { ReceiptGenerator } from "../facilitator/receipts.js";
 import { createApp, parseSettlerKey } from "../facilitator/server.js";
+import { VerifyModule } from "../facilitator/verify.js";
 import type {
   PaymentPayload,
   SettleResult,
@@ -497,6 +498,33 @@ describe("SettleEndpoint", () => {
     expect(String(response.body.error)).not.toContain("verification_failed");
     expect(calls.settle).toBe(0);
     expect(marked).toEqual([]);
+  });
+
+  it("rejects a payer that is not text with 402 instead of throwing", async () => {
+    let settles = 0;
+    const endpoint = new SettleEndpoint({
+      verifyModule: new VerifyModule({ client: {} as PublicClient }),
+      settleModule: {
+        settle: async () => {
+          settles++;
+          return { success: true, txHash: HASH, outcome: "settled" };
+        },
+      },
+      receiptGenerator: new ReceiptGenerator(),
+    });
+    const malformed = {
+      ...payment,
+      payload: {
+        ...payment.payload,
+        authorization: { ...payment.payload.authorization, from: 12345 },
+      },
+    } as unknown as PaymentPayload;
+
+    const response = await endpoint.handle({ paymentPayload: malformed });
+
+    expect(response.status).toBe(402);
+    expect(response.body.error).toBe("verification_failed: invalid_authorization");
+    expect(settles).toBe(0);
   });
 
   it("rejects a payload that fails verification without settling it", async () => {

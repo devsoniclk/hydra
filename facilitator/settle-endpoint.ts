@@ -355,7 +355,12 @@ export class SettleEndpoint {
  */
 function authorizationKey(payload: PaymentPayload): string | undefined {
   const auth = payload.payload?.authorization;
-  if (!auth?.nonce || !auth.from) return undefined;
+  // Anything but text cannot be a payment that was settled, and calling
+  // toLowerCase on it threw before the request reached verification, so a
+  // malformed payload came back as a 500 that clients read as "may have
+  // broadcast". Verification rejects it with a 402 instead.
+  if (typeof auth?.nonce !== "string" || typeof auth.from !== "string") return undefined;
+  if (!auth.nonce || !auth.from) return undefined;
   return `${payload.network}:${auth.from.toLowerCase()}:${auth.nonce.toLowerCase()}`;
 }
 
@@ -367,8 +372,8 @@ function sameAuthorization(a: PaymentPayload, b: PaymentPayload): boolean {
   const right = b.payload?.authorization;
   if (!left || !right) return false;
 
-  const same = (x: string | undefined, y: string | undefined) =>
-    (x ?? "").toLowerCase() === (y ?? "").toLowerCase();
+  const same = (x: unknown, y: unknown) =>
+    String(x ?? "").toLowerCase() === String(y ?? "").toLowerCase();
 
   return (
     same(left.from, right.from) &&
