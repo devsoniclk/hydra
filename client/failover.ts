@@ -217,6 +217,19 @@ export class FailoverClient extends EventEmitter {
           return result;
         }
 
+        // The same holds for a request the facilitator could not read, such
+        // as a payload that is not an object (400) or one over its size limit
+        // (413). Counting these let a payer who sent X-PAYMENT "0" three times
+        // open the breaker of every facilitator and stop all payments.
+        if (status === 400 || status === 413) {
+          this.markSuccess(facilitator.url);
+          return {
+            ...result,
+            success: false,
+            error: result.error ?? `request_refused (HTTP ${status})`,
+          };
+        }
+
         const reason = result.error ?? `settle_failed (HTTP ${status})`;
         errors.push(`${facilitator.url}: ${reason}`);
         this.markFailure(facilitator.url, reason);

@@ -86,7 +86,10 @@ per payment: a server that serves every successful settle would serve a
 replayed `X-PAYMENT` header again for the same money.
 
 `FailoverClient` reads this. It moves to the next facilitator only when the
-facilitator says nothing was broadcast, or refuses with a 4xx. A 5xx with no
+facilitator says nothing was broadcast, or refuses with a 4xx. A refusal of the
+payment (`402`) or of the request itself (`400`, `413`) is returned to the
+caller instead, since every facilitator would refuse it the same way, and it
+does not count against the facilitator's circuit breaker. A 5xx with no
 outcome, a 202, or its own timeout stops the failover and returns the hash,
 because the same authorization can only settle once and a second facilitator
 would just fail on the nonce. An exact retry of a payment that settled or is
