@@ -232,7 +232,7 @@ export class FailoverClient extends EventEmitter {
 
         const reason = result.error ?? `settle_failed (HTTP ${status})`;
         errors.push(`${facilitator.url}: ${reason}`);
-        this.markFailure(facilitator.url, reason);
+        this.markFailure(facilitator.url);
 
         if (mayHaveBroadcast(result, status)) {
           // Say so on the result the caller receives, even when the facilitator
@@ -259,7 +259,7 @@ export class FailoverClient extends EventEmitter {
       } catch (error) {
         const message = error instanceof Error ? error.message : "network_error";
         errors.push(`${facilitator.url}: ${message}`);
-        this.markFailure(facilitator.url, message);
+        this.markFailure(facilitator.url);
 
         if (!isConnectFailure(error)) {
           // The request went out and no answer came back. The transfer may have
@@ -318,7 +318,7 @@ export class FailoverClient extends EventEmitter {
         return result;
       } catch (error) {
         const message = error instanceof Error ? error.message : "network_error";
-        this.markFailure(facilitator.url, message);
+        this.markFailure(facilitator.url);
 
         this.emit("failover", {
           from: facilitator.url,
@@ -443,8 +443,13 @@ export class FailoverClient extends EventEmitter {
 
   /**
    * Mark a facilitator as failed, potentially opening circuit breaker
+   *
+   * Opening the breaker emits nothing. The request that moves on emits the
+   * failover event itself, so this used to report the same move twice, and it
+   * reported a failover with "to" set to "none" for a pending transfer the
+   * client returned without trying anywhere else.
    */
-  private markFailure(url: string, error: string): void {
+  private markFailure(url: string): void {
     const state = this.facilitators.get(url);
     if (!state) return;
 
@@ -455,12 +460,6 @@ export class FailoverClient extends EventEmitter {
     if (state.failures >= 3) {
       state.healthy = false;
       state.circuitOpenUntil = Date.now() + this.circuitBreakerDurationMs;
-
-      this.emit("failover", {
-        from: url,
-        to: this.peekNextFacilitatorUrl(),
-        error,
-      });
     }
   }
 
