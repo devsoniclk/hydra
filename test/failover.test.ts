@@ -607,4 +607,26 @@ describe("FailoverClient settlement safety", () => {
     await client.settle(mockPayment);
     expect(client.getHealthyFacilitators()).toEqual([]);
   });
+
+  it("accepts facilitator URLs written with a trailing slash", async () => {
+    const facilitator = await stub((request, respond) =>
+      request.path === "/verify"
+        ? respond(200, { valid: true })
+        : request.path === "/settle"
+          ? respond(200, { success: true, txHash: "0xslash", outcome: "settled" })
+          : respond(404, { error: "not_found" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [`${facilitator.url}/`],
+      healthcheckMs: 60_000,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    expect(await client.verify(mockPayment)).toEqual({ valid: true });
+    expect((await client.settle(mockPayment)).txHash).toBe("0xslash");
+    expect(facilitator.requests.map((request) => request.path)).toEqual(["/verify", "/settle"]);
+    expect(client.getHealthyFacilitators()).toEqual([facilitator.url]);
+  });
 });
