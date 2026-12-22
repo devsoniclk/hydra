@@ -230,6 +230,15 @@ export class FailoverClient extends EventEmitter {
           this.rememberSettle(key, payload, unconfirmed);
           return unconfirmed;
         }
+
+        // Nothing was broadcast, so the payment moves on. Only a refused
+        // connection used to emit this, so a facilitator answering 503 or
+        // not_broadcast was routed around without the event saying so.
+        this.emit("failover", {
+          from: facilitator.url,
+          to: this.peekNextFacilitatorUrl(tried),
+          error: reason,
+        });
       } catch (error) {
         const message = error instanceof Error ? error.message : "network_error";
         errors.push(`${facilitator.url}: ${message}`);
