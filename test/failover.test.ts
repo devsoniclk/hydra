@@ -629,4 +629,53 @@ describe("FailoverClient settlement safety", () => {
     expect(facilitator.requests.map((request) => request.path)).toEqual(["/verify", "/settle"]);
     expect(client.getHealthyFacilitators()).toEqual([facilitator.url]);
   });
+
+  it("moves on from a refusal whose error is an object instead of calling it indeterminate", async () => {
+    // How many API gateways answer a rate limited request
+    const limited = await stub((_request, respond) =>
+      respond(429, { error: { code: 429, message: "Too many requests" } }),
+    );
+    const working = await stub((_request, respond) =>
+      respond(200, { success: true, txHash: "0xsecond", outcome: "settled" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [limited.url, working.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const failovers: Array<{ from: string; to: string; error: string }> = [];
+    client.on("failover", (event) => failovers.push(event));
+
+    const result = await client.settle(mockPayment);
+
+    expect(result.success).toBe(true);
+    expect(result.txHash).toBe("0xsecond");
+    expect(failovers).toEqual([
+      { from: limited.url, to: working.url, error: "Too many requests" },
+    ]);
+  });
+
+  it("does not take a body that is not an object for a settle result", async () => {
+    const empty = await stub((_request, respond) => respond(429, null));
+    const working = await stub((_request, respond) =>
+      respond(200, { success: true, txHash: "0xsecond", outcome: "settled" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [empty.url, working.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const result = await client.settle(mockPayment);
+
+    expect(result.success).toBe(true);
+    expect(result.txHash).toBe("0xsecond");
+  });
 });

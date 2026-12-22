@@ -618,8 +618,25 @@ function unmetRequirement(
  * promised.
  */
 function fromWire(data: unknown): SettleResult {
+  // Anything but an object is not a settle result. null used to be returned
+  // as one, and reading it threw inside the request, which reads as "no
+  // answer, may have broadcast".
+  if (data === null || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error("settle response is not an object");
+  }
+
   const result = data as SettleResult;
-  const blockNumber = (data as { blockNumber?: unknown } | null)?.blockNumber;
+
+  // Gateways in front of a facilitator often answer {"error": {"message":
+  // ...}}. Calling includes on that object threw the same way, so a 429 from
+  // a rate limiter was reported as a transfer that may be on chain.
+  const error = (data as { error?: unknown }).error;
+  if (error !== undefined && typeof error !== "string") {
+    const message = (error as { message?: unknown } | null)?.message;
+    result.error = typeof message === "string" ? message : JSON.stringify(error);
+  }
+
+  const blockNumber = (data as { blockNumber?: unknown }).blockNumber;
 
   if (typeof blockNumber === "string" || typeof blockNumber === "number") {
     try {
