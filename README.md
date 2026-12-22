@@ -140,7 +140,7 @@ When Hydra cannot reach its RPC to check a payment, that is its own outage and n
 |---|---|---|
 | `PORT` | `8402` | Listen port |
 | `RPC_URL` | `https://mainnet.base.org` | EVM RPC |
-| `SETTLER_KEY` | required | Private key for settlement |
+| `SETTLER_KEY` | — | Private key (`0x` and 64 hex characters) of the account that sends Base settlements and pays their gas. Without it Hydra runs verify only: `/verify` works, and `/settle` answers a Base payment with `500`, `outcome: "not_broadcast"` and `retryable: true`, so `FailoverClient` moves on to the next facilitator. Solana settlement does not use it |
 | `SOLANA_RPC_URL` | — | Solana RPC. Settling Solana payments is off until it is set; verify falls back to the public mainnet RPC |
 | `RECEIPT_TIMEOUT_MS` | `30000` | How long `/settle` waits for a receipt before answering `202` with the hash |
 | `MAX_BODY_BYTES` | `262144` | Largest request body `/verify` and `/settle` accept; bigger ones get `413` |
