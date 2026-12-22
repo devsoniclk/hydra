@@ -211,8 +211,10 @@ export function createApp(deps: AppDependencies, options: AppOptions = {}): Hono
         body.paymentRequirements,
       );
 
+      // A check the facilitator could not run is its own outage: 503 lets a
+      // client try another facilitator, where 402 says the payment is bad.
       if (!result.valid) {
-        return c.json(result, 402);
+        return c.json(result, result.retryable ? 503 : 402);
       }
 
       return c.json(result);

@@ -61,6 +61,11 @@ const TRANSFER_WITH_AUTHORIZATION_TYPES = {
 /** A uint256 written as a plain decimal string */
 const DECIMAL_UINT = /^\d{1,78}$/;
 
+/** True when the text is a decimal that fits in a uint256 */
+function isUint256(text: string): boolean {
+  return DECIMAL_UINT.test(text) && BigInt(text) < 2n ** 256n;
+}
+
 /** A bytes32 written as 0x-prefixed hex */
 const BYTES32 = /^0x[0-9a-fA-F]{64}$/;
 
@@ -253,11 +258,13 @@ export class VerifyModule {
       if (!isAddress(from, { strict: false }) || !isAddress(to, { strict: false })) {
         return { valid: false, reason: "invalid_address" };
       }
-      if (!DECIMAL_UINT.test(value) || BigInt(value) === 0n) {
+      if (!isUint256(value) || BigInt(value) === 0n) {
         return { valid: false, reason: "invalid_value" };
       }
       const after = validAfter || "0";
-      if (!DECIMAL_UINT.test(after) || !DECIMAL_UINT.test(validBefore)) {
+      // 78 digits can exceed a uint256, which made the typed-data encoding
+      // throw below, where a throw is taken for an RPC outage.
+      if (!isUint256(after) || !isUint256(validBefore)) {
         return { valid: false, reason: "invalid_validity_window" };
       }
       if (!BYTES32.test(nonce)) {
@@ -349,7 +356,9 @@ export class VerifyModule {
       return { valid: true };
     } catch (error) {
       const message = error instanceof Error ? error.message : "unknown_error";
-      return { valid: false, reason: `evm_verification_error: ${message}` };
+      // The inputs were checked above and a bad signature returns false, so
+      // what throws here is the RPC: an outage, not a bad payment.
+      return { valid: false, reason: `evm_verification_error: ${message}`, retryable: true };
     }
   }
 
@@ -374,7 +383,9 @@ export class VerifyModule {
         return { valid: false, reason: error.message };
       }
       const message = error instanceof Error ? error.message : "unknown_error";
-      return { valid: false, reason: `solana_verification_error: ${message}` };
+      // Every check of the payment itself throws SolanaPaymentError, so this
+      // is the RPC failing, not the payment.
+      return { valid: false, reason: `solana_verification_error: ${message}`, retryable: true };
     }
   }
 }

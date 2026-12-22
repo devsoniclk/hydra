@@ -23,7 +23,7 @@ export interface BatchSettlerOptions {
     verifyPayment(
       payload: PaymentPayload,
       requirements?: PaymentRequirements,
-    ): Promise<{ valid: boolean; reason?: string }>;
+    ): Promise<{ valid: boolean; reason?: string; retryable?: boolean }>;
   };
   /** Records nonces that may have reached the chain, as /settle does */
   replayGuard?: NonceRecorder;
@@ -144,7 +144,7 @@ export class BatchSettler {
           index: item.index,
           success: false,
           outcome: "not_broadcast",
-          retryable: false,
+          retryable: verification.retryable === true,
           error: `verification_failed: ${verification.reason ?? "unknown"}`,
         };
       }

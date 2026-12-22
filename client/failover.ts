@@ -339,6 +339,12 @@ export class FailoverClient extends EventEmitter {
         signal: controller.signal,
       });
 
+      // A server error, or a facilitator that could not reach the chain,
+      // says nothing about the payment, so the next facilitator is asked.
+      if (response.status >= 500) {
+        throw new Error(`verify_unavailable: HTTP ${response.status} from ${facilitatorUrl}`);
+      }
+
       const data = (await response.json()) as VerifyResult;
       return data;
     } finally {

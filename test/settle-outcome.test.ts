@@ -439,6 +439,25 @@ describe("SettleEndpoint", () => {
     expect(calls.settle).toBe(1);
   });
 
+  it("answers 503 and retryable when the payment could not be checked", async () => {
+    const { endpoint, calls, marked } = endpointWith({
+      verify: async () => ({
+        valid: false,
+        reason: "evm_verification_error: HTTP request failed",
+        retryable: true,
+      }),
+    });
+
+    const response = await endpoint.handle({ paymentPayload: payment });
+
+    expect(response.status).toBe(503);
+    expect(response.body.outcome).toBe("not_broadcast");
+    expect(response.body.retryable).toBe(true);
+    expect(String(response.body.error)).not.toContain("verification_failed");
+    expect(calls.settle).toBe(0);
+    expect(marked).toEqual([]);
+  });
+
   it("rejects a payload that fails verification without settling it", async () => {
     const { endpoint, calls } = endpointWith({
       verify: async () => ({ valid: false, reason: "nonce_already_used" }),

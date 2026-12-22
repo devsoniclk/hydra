@@ -60,7 +60,7 @@ export interface SettleEndpointOptions {
   now?: () => number;
 }
 
-export type SettleStatus = 200 | 202 | 400 | 402 | 500;
+export type SettleStatus = 200 | 202 | 400 | 402 | 500 | 503;
 
 export interface SettleResponse {
   status: SettleStatus;
@@ -153,6 +153,22 @@ export class SettleEndpoint {
 
       // Verify first, as before
       const verifyResult = await this.verifyModule.verifyPayment(paymentPayload, requirements);
+      if (!verifyResult.valid && verifyResult.retryable) {
+        // The facilitator could not reach the chain to check the payment.
+        // That is this facilitator's outage, so it must not read as a
+        // rejected payment, which the failover client returns to the caller
+        // as final instead of trying the next facilitator.
+        return {
+          status: 503,
+          body: {
+            success: false,
+            error: `verification_unavailable: ${verifyResult.reason}`,
+            outcome: "not_broadcast",
+            mayHaveBroadcast: false,
+            retryable: true,
+          },
+        };
+      }
       if (!verifyResult.valid) {
         return {
           status: 402,

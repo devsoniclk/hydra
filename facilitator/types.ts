@@ -40,6 +40,12 @@ export interface PaymentRequirements {
 export interface VerifyResult {
   valid: boolean;
   reason?: string;
+  /**
+   * True when the payment could not be checked because the facilitator failed
+   * to reach the chain, not because anything is wrong with the payment.
+   * Another facilitator, or this one later, may still accept it.
+   */
+  retryable?: boolean;
 }
 
 /**
