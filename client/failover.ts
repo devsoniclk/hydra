@@ -108,9 +108,14 @@ export class FailoverClient extends EventEmitter {
 
   /**
    * Get the next healthy facilitator using round-robin
+   *
+   * Facilitators this request already asked are skipped. The rotation index
+   * is shared by every request and the healthy list shrinks as breakers open,
+   * so without this the rotation could land on one already tried, and the
+   * request gave up with a healthy facilitator never asked.
    */
-  private getNextFacilitator(): FacilitatorState | null {
-    const healthy = this.getHealthyFacilitators();
+  private getNextFacilitator(exclude?: ReadonlySet<string>): FacilitatorState | null {
+    const healthy = this.untried(exclude);
     if (healthy.length === 0) return null;
 
     const url = healthy[this.currentIndex % healthy.length];
@@ -121,10 +126,16 @@ export class FailoverClient extends EventEmitter {
   /**
    * Name the facilitator the rotation would pick next, without consuming it
    */
-  private peekNextFacilitatorUrl(): string {
-    const healthy = this.getHealthyFacilitators();
+  private peekNextFacilitatorUrl(exclude?: ReadonlySet<string>): string {
+    const healthy = this.untried(exclude);
     if (healthy.length === 0) return "none";
     return healthy[this.currentIndex % healthy.length];
+  }
+
+  /** Healthy facilitators, less the ones a request has already asked */
+  private untried(exclude?: ReadonlySet<string>): string[] {
+    const healthy = this.getHealthyFacilitators();
+    return exclude ? healthy.filter((url) => !exclude.has(url)) : healthy;
   }
 
   /**
@@ -166,16 +177,17 @@ export class FailoverClient extends EventEmitter {
     const maxAttempts = Math.min(this.maxRetries, this.facilitators.size);
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const facilitator = this.getNextFacilitator();
+      const facilitator = this.getNextFacilitator(tried);
 
       if (!facilitator) {
+        // Every facilitator still in rotation has been asked
+        if (tried.size > 0) break;
         return {
           success: false,
           error: `all_facilitators_unavailable: ${errors.join("; ")}`,
         };
       }
 
-      if (tried.has(facilitator.url)) continue;
       tried.add(facilitator.url);
 
       try {
@@ -239,7 +251,7 @@ export class FailoverClient extends EventEmitter {
 
         this.emit("failover", {
           from: facilitator.url,
-          to: this.peekNextFacilitatorUrl(),
+          to: this.peekNextFacilitatorUrl(tried),
           error: message,
         });
       }
@@ -265,13 +277,13 @@ export class FailoverClient extends EventEmitter {
     const maxAttempts = Math.min(this.maxRetries, this.facilitators.size);
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const facilitator = this.getNextFacilitator();
+      const facilitator = this.getNextFacilitator(tried);
 
       if (!facilitator) {
+        if (tried.size > 0) break;
         return { valid: false, reason: "all_facilitators_unavailable" };
       }
 
-      if (tried.has(facilitator.url)) continue;
       tried.add(facilitator.url);
 
       try {
@@ -284,7 +296,7 @@ export class FailoverClient extends EventEmitter {
 
         this.emit("failover", {
           from: facilitator.url,
-          to: this.peekNextFacilitatorUrl(),
+          to: this.peekNextFacilitatorUrl(tried),
           error: message,
         });
       }
