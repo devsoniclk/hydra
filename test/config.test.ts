@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { describeUrl, parseReceiptTimeout } from "../facilitator/server.js";
+import { describeUrl, parsePort, parseReceiptTimeout } from "../facilitator/server.js";
 
 describe("describeUrl", () => {
   it("hides an API key in the path", () => {
@@ -42,5 +42,24 @@ describe("parseReceiptTimeout", () => {
     expect(() => parseReceiptTimeout("0")).toThrow("RECEIPT_TIMEOUT_MS");
     expect(() => parseReceiptTimeout("-5")).toThrow("RECEIPT_TIMEOUT_MS");
     expect(() => parseReceiptTimeout("30s")).toThrow("RECEIPT_TIMEOUT_MS");
+  });
+});
+
+describe("parsePort", () => {
+  it("defaults to 8402 when PORT is unset or empty", () => {
+    expect(parsePort(undefined)).toBe(8402);
+    expect(parsePort("")).toBe(8402);
+  });
+
+  it("reads a port number", () => {
+    expect(parsePort("3000")).toBe(3000);
+  });
+
+  it("refuses values that are not a port", () => {
+    expect(() => parsePort("abc")).toThrow("PORT");
+    expect(() => parsePort("8402abc")).toThrow("PORT");
+    expect(() => parsePort("0")).toThrow("PORT");
+    expect(() => parsePort("70000")).toThrow("PORT");
+    expect(() => parsePort("-1")).toThrow("PORT");
   });
 });
