@@ -104,11 +104,13 @@ describe("FailoverClient repeated payments", () => {
       settleTimeout: 2000,
     });
 
-    await client.settle(first, requirements);
+    const original = await client.settle(first, requirements);
     const retry = await client.settle(structuredClone(first), requirements);
 
+    expect(original.repeat).toBeUndefined();
     expect(retry.success).toBe(true);
     expect(retry.txHash).toBe("0xfirst");
+    expect(retry.repeat).toBe(true);
     expect(settles).toHaveLength(1);
   });
 });

@@ -173,7 +173,7 @@ export class FailoverClient extends EventEmitter {
       // An exact retry of a payment that already settled or is pending. Sending
       // it again cannot produce a second charge, but it can hide the first
       // transfer, so the first result stands.
-      return known.result;
+      return { ...known.result, repeat: true };
     }
 
     const errors: string[] = [];
