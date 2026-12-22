@@ -99,3 +99,28 @@ describe("parseMaxBodyBytes", () => {
     }
   });
 });
+
+describe("POST /verify", () => {
+  function appVerifying(result: { valid: boolean; reason?: string; retryable?: boolean }) {
+    const verifyModule = { verifyPayment: async () => result } as unknown as VerifyLike;
+    const settleEndpoint = { handle: async () => ({ status: 200 as const, body: {} }) };
+    return createApp({ verifyModule, settleEndpoint, receiptGenerator: new ReceiptGenerator() });
+  }
+
+  it("answers 402 for a payment that fails its checks", async () => {
+    const app = appVerifying({ valid: false, reason: "invalid_signature" });
+    const response = await app.fetch(post("/verify", JSON.stringify({ paymentPayload: {} })));
+    expect(response.status).toBe(402);
+  });
+
+  it("answers 503 when the checks could not be run", async () => {
+    const app = appVerifying({
+      valid: false,
+      reason: "evm_verification_error: HTTP request failed",
+      retryable: true,
+    });
+    const response = await app.fetch(post("/verify", JSON.stringify({ paymentPayload: {} })));
+    expect(response.status).toBe(503);
+    expect(((await response.json()) as { retryable?: boolean }).retryable).toBe(true);
+  });
+});

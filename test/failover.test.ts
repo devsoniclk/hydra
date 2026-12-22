@@ -508,4 +508,42 @@ describe("FailoverClient settlement safety", () => {
     expect(client.getHealthyFacilitators()).toEqual([facilitator.url]);
     expect(failovers).toHaveLength(0);
   });
+
+  it("tries the next facilitator when one cannot reach the chain to verify", async () => {
+    const unavailable = await stub((request, respond) =>
+      request.path === "/verify"
+        ? respond(503, {
+            valid: false,
+            reason: "evm_verification_error: HTTP request failed",
+            retryable: true,
+          })
+        : respond(503, {
+            success: false,
+            error: "verification_unavailable: evm_verification_error: HTTP request failed",
+            outcome: "not_broadcast",
+            mayHaveBroadcast: false,
+            retryable: true,
+          }),
+    );
+    const working = await stub((request, respond) =>
+      request.path === "/verify"
+        ? respond(200, { valid: true })
+        : respond(200, { success: true, txHash: "0xsecond", outcome: "settled" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [unavailable.url, working.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const verified = await client.verify(mockPayment);
+    expect(verified).toEqual({ valid: true });
+
+    const settled = await client.settle(mockPayment);
+    expect(settled.success).toBe(true);
+    expect(settled.txHash).toBe("0xsecond");
+  });
 });

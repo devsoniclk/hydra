@@ -119,6 +119,8 @@ Both take `{ paymentPayload, paymentRequirements }`. Send `paymentRequirements` 
 
 A body that is not a JSON object gets `400` with `invalid_json`, and one over `MAX_BODY_BYTES` gets `413`, so a caller can tell a request it must fix from a server error worth retrying.
 
+When Hydra cannot reach its RPC to check a payment, that is its own outage and not a verdict on the payment: `/verify` answers `503` with `retryable: true`, and `/settle` answers `503` with `outcome: "not_broadcast"` and `retryable: true`. `FailoverClient` then asks the next facilitator instead of rejecting the payment.
+
 `GET /health` — uptime + version check for load balancers and the failover client.
 
 ## Config

@@ -82,6 +82,24 @@ describe("BatchSettler", () => {
     batch.destroy();
   });
 
+  it("says a payment that could not be checked may be retried", async () => {
+    const batch = new BatchSettler({
+      batchSize: 100,
+      flushIntervalMs: 60_000,
+      verifyModule: {
+        async verifyPayment() {
+          return { valid: false, reason: "evm_verification_error: HTTP request failed", retryable: true };
+        },
+      },
+      settleModule: { settle: async () => ({ success: true }) },
+    });
+    await batch.addPayment(payment("rpc-down"));
+    const [result] = await batch.flush();
+
+    expect(result).toMatchObject({ success: false, outcome: "not_broadcast", retryable: true });
+    batch.destroy();
+  });
+
   it("refuses a second payment with the same nonce in one batch", async () => {
     const { batch } = setup({});
     await batch.addPayment(payment("n1"));
