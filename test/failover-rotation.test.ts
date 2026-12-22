@@ -135,3 +135,77 @@ describe("FailoverClient rotation", () => {
     expect(b.paths).toEqual(["/settle"]);
   });
 });
+
+describe("FailoverClient failover events", () => {
+  const servers: Server[] = [];
+  let client: FailoverClient | undefined;
+
+  afterEach(async () => {
+    client?.destroy();
+    client = undefined;
+    while (servers.length > 0) {
+      const server = servers.pop()!;
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("emits failover when a settle moves on after nothing was broadcast", async () => {
+    const down = await facilitator(503, {
+      success: false,
+      error: "verification_unavailable: evm_verification_error: HTTP request failed",
+      outcome: "not_broadcast",
+      retryable: true,
+    });
+    const up = await facilitator(200, { success: true, txHash: "0xok", outcome: "settled" });
+    servers.push(down.server, up.server);
+
+    client = new FailoverClient({
+      facilitators: [down.url, up.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+    const events: Array<{ from: string; to: string; error: string }> = [];
+    client.on("failover", (event) => events.push(event));
+
+    const result = await client.settle(payment(6));
+
+    expect(result.success).toBe(true);
+    expect(events).toEqual([
+      {
+        from: down.url,
+        to: up.url,
+        error: "verification_unavailable: evm_verification_error: HTTP request failed",
+      },
+    ]);
+  });
+
+  it("does not emit failover for a transfer that may be on chain", async () => {
+    const pending = await facilitator(202, {
+      success: false,
+      txHash: "0xpending",
+      outcome: "pending",
+      mayHaveBroadcast: true,
+      retryable: false,
+    });
+    const up = await facilitator(200, { success: true, txHash: "0xok", outcome: "settled" });
+    servers.push(pending.server, up.server);
+
+    client = new FailoverClient({
+      facilitators: [pending.url, up.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+    const events: unknown[] = [];
+    client.on("failover", (event) => events.push(event));
+
+    const result = await client.settle(payment(7));
+
+    expect(result.txHash).toBe("0xpending");
+    expect(events).toEqual([]);
+  });
+});
