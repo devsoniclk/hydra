@@ -69,8 +69,12 @@ export class FailoverClient extends EventEmitter {
     this.timeout = config.timeout ?? 10_000;
     this.settleTimeout = config.settleTimeout ?? 60_000;
 
-    // Initialize facilitator states
-    for (const url of config.facilitators) {
+    // Initialize facilitator states. Request paths are appended to the URL,
+    // so a trailing slash used to produce "//settle", which a facilitator
+    // answers with 404: settles silently went elsewhere and verify returned
+    // the 404 body as its result.
+    for (const configured of config.facilitators) {
+      const url = configured.replace(/\/+$/, "");
       this.facilitators.set(url, {
         url,
         healthy: true,
