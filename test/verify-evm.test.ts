@@ -181,6 +181,16 @@ describe("VerifyModule EVM signature checks", () => {
     expect(result).toEqual({ valid: true });
   });
 
+  it("rejects a payer, payee or nonce that is not text", async () => {
+    for (const field of ["from", "to", "nonce"] as const) {
+      const payment = await signedPayment();
+      (payment.payload.authorization as Record<string, unknown>)[field] = 12345;
+
+      const result = await verifier().verifyPayment(payment);
+      expect(result).toEqual({ valid: false, reason: "invalid_authorization" });
+    }
+  });
+
   it("rejects a nonce that is not 32 bytes", async () => {
     const payment = await signedPayment();
     payment.payload.authorization.nonce = "0x01";
