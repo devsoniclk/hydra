@@ -449,6 +449,37 @@ describe("SettleEndpoint", () => {
     expect(failed.marked).toEqual([]);
   });
 
+  it("answers a repeat of an unknown outcome with that outcome, not a rejection", async () => {
+    const spent = new Set<string>();
+    const { endpoint, calls } = endpointWith({
+      // As VerifyModule does once the nonce has been marked
+      verify: async (payload) =>
+        spent.has(payload.payload.authorization.nonce)
+          ? { valid: false, reason: "nonce_already_used" }
+          : { valid: true },
+      settle: async (payload) => {
+        spent.add(payload.payload.authorization.nonce);
+        return {
+          success: false,
+          error: "base_settlement_error: HTTP request failed",
+          outcome: "unknown",
+          mayHaveBroadcast: true,
+          retryable: false,
+        };
+      },
+    });
+
+    const first = await endpoint.handle({ paymentPayload: payment });
+    const again = await endpoint.handle({ paymentPayload: structuredClone(payment) });
+
+    expect(first.status).toBe(202);
+    expect(again.status).toBe(202);
+    expect(again.body.outcome).toBe("unknown");
+    expect(again.body.mayHaveBroadcast).toBe(true);
+    expect(again.body.repeat).toBe(true);
+    expect(calls.settle).toBe(1);
+  });
+
   it("does not answer a different payment that reuses the nonce", async () => {
     let verifyCalls = 0;
     const { endpoint, calls } = endpointWith({

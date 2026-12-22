@@ -286,7 +286,11 @@ export class SettleEndpoint {
     key: string | undefined,
     payload: PaymentPayload,
   ): SettleResponse {
-    if (key && result.txHash) {
+    // Remembered whenever the nonce was spent, not only when there is a hash.
+    // An unknown outcome has none, and its retry used to be verified again,
+    // where the spent nonce answered 402 nonce_already_used: a rejection of a
+    // payment that may already have moved the payer's money.
+    if (key && (result.txHash || result.outcome !== "not_broadcast")) {
       this.prune();
       // Re-inserted rather than updated, so the map stays in expiry order
       this.records.delete(key);
