@@ -300,7 +300,7 @@ export class SettleEndpoint {
     const body = toWireResult(result);
 
     if (result.success) {
-      const header = this.receiptGenerator.generateHeader(result) ?? undefined;
+      const header = this.receiptGenerator.generateHeader(result, payload.scheme) ?? undefined;
       return { status: 200, body, header };
     }
 
