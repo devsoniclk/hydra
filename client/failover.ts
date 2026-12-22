@@ -87,11 +87,18 @@ export class FailoverClient extends EventEmitter {
 
   /**
    * Get list of healthy facilitator URLs
+   *
+   * A facilitator whose circuit breaker has run out is back in rotation and
+   * the next request decides. It used to wait for a passing /health check as
+   * well, so a facilitator that does not serve /health, as other x402
+   * facilitators need not, was shut out for good after three failures. A
+   * failure on that next request reopens the breaker at once, because the
+   * failure count is only reset by a success.
    */
   getHealthyFacilitators(): string[] {
     const now = Date.now();
     return Array.from(this.facilitators.values())
-      .filter((f) => f.healthy && now >= f.circuitOpenUntil)
+      .filter((f) => now >= f.circuitOpenUntil)
       .map((f) => f.url);
   }
 
