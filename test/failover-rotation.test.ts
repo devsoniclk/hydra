@@ -208,4 +208,94 @@ describe("FailoverClient failover events", () => {
     expect(result.txHash).toBe("0xpending");
     expect(events).toEqual([]);
   });
+
+  it("emits one failover per move when the breaker opens", async () => {
+    const down = await facilitator(503, {
+      success: false,
+      error: "verification_unavailable: evm_verification_error: HTTP request failed",
+      outcome: "not_broadcast",
+      retryable: true,
+    });
+    const up = await facilitator(200, { success: true, txHash: "0xok", outcome: "settled" });
+    servers.push(down.server, up.server);
+
+    client = new FailoverClient({
+      facilitators: [down.url, up.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+    const events: Array<{ from: string; to: string }> = [];
+    client.on("failover", (event) => events.push(event));
+
+    for (let i = 0; i < 6; i++) {
+      expect((await client.settle(payment(20 + i))).success).toBe(true);
+    }
+
+    // The third refusal opens the breaker, and after that the facilitator is
+    // not asked at all
+    expect(down.paths).toHaveLength(3);
+    expect(events).toHaveLength(3);
+    for (const event of events) {
+      expect(event).toMatchObject({ from: down.url, to: up.url });
+    }
+  });
+
+  it("emits one failover per move when verify opens the breaker", async () => {
+    const down = await facilitator(503, {
+      valid: false,
+      reason: "evm_verification_error: HTTP request failed",
+      retryable: true,
+    });
+    const up = await facilitator(200, { valid: true });
+    servers.push(down.server, up.server);
+
+    client = new FailoverClient({
+      facilitators: [down.url, up.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+    });
+    const events: Array<{ from: string; to: string }> = [];
+    client.on("failover", (event) => events.push(event));
+
+    for (let i = 0; i < 6; i++) {
+      expect((await client.verify(payment(30 + i))).valid).toBe(true);
+    }
+
+    expect(down.paths).toHaveLength(3);
+    expect(events).toHaveLength(3);
+    for (const event of events) {
+      expect(event).toMatchObject({ from: down.url, to: up.url });
+    }
+  });
+
+  it("does not emit failover when a pending transfer opens the breaker", async () => {
+    const pending = await facilitator(202, {
+      success: false,
+      txHash: "0xpending",
+      outcome: "pending",
+      mayHaveBroadcast: true,
+      retryable: false,
+    });
+    servers.push(pending.server);
+
+    client = new FailoverClient({
+      facilitators: [pending.url],
+      healthcheckMs: 60_000,
+      maxRetries: 1,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+    const events: unknown[] = [];
+    client.on("failover", (event) => events.push(event));
+
+    for (let i = 0; i < 3; i++) {
+      expect((await client.settle(payment(40 + i))).txHash).toBe("0xpending");
+    }
+
+    expect(client.getHealthyFacilitators()).toEqual([]);
+    expect(events).toEqual([]);
+  });
 });
