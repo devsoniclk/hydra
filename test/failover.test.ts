@@ -678,4 +678,48 @@ describe("FailoverClient settlement safety", () => {
     expect(result.success).toBe(true);
     expect(result.txHash).toBe("0xsecond");
   });
+
+  it("asks the next facilitator when a verify answer has no verdict", async () => {
+    // A rate limiter in front of a facilitator, and a URL that is not one
+    for (const [status, body] of [
+      [429, { error: "rate_limited" }],
+      [404, { error: "not_found" }],
+    ] as const) {
+      const broken = await stub((_request, respond) => respond(status, body));
+      const working = await stub((_request, respond) => respond(200, { valid: true }));
+
+      client = new FailoverClient({
+        facilitators: [broken.url, working.url],
+        healthcheckMs: 60_000,
+        maxRetries: 2,
+        timeout: 1000,
+        settleTimeout: 2000,
+      });
+
+      const failovers: Array<{ from: string; to: string }> = [];
+      client.on("failover", ({ from, to }) => failovers.push({ from, to }));
+
+      expect(await client.verify(mockPayment)).toEqual({ valid: true });
+      expect(failovers).toEqual([{ from: broken.url, to: working.url }]);
+      client.destroy();
+    }
+  });
+
+  it("still returns a rejected payment from verify without failing over", async () => {
+    const rejecting = await stub((_request, respond) =>
+      respond(402, { valid: false, reason: "insufficient_amount" }),
+    );
+    const other = await stub((_request, respond) => respond(200, { valid: true }));
+
+    client = new FailoverClient({
+      facilitators: [rejecting.url, other.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    expect(await client.verify(mockPayment)).toEqual({ valid: false, reason: "insufficient_amount" });
+    expect(other.requests).toEqual([]);
+  });
 });
