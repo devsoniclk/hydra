@@ -394,8 +394,34 @@ export class FailoverClient extends EventEmitter {
         throw new Error(`verify_unavailable: HTTP ${response.status} from ${facilitatorUrl}`);
       }
 
-      const data = (await response.json()) as VerifyResult;
-      return data;
+      let data: unknown;
+      try {
+        data = await response.json();
+      } catch {
+        data = undefined;
+      }
+
+      // Only an answer with a verdict is one. Any other body, such as a 404
+      // or a rate limiter's 429, used to be returned as the result, so the
+      // payment read as invalid and no other facilitator was asked.
+      if (typeof (data as { valid?: unknown } | null)?.valid === "boolean") {
+        return data as VerifyResult;
+      }
+
+      // A request the facilitator could not read would be refused the same
+      // way everywhere, as settle treats it.
+      if (response.status === 400 || response.status === 413) {
+        const body = data as { reason?: unknown; error?: unknown } | null | undefined;
+        const reason =
+          typeof body?.reason === "string"
+            ? body.reason
+            : typeof body?.error === "string"
+              ? body.error
+              : `request_refused (HTTP ${response.status})`;
+        return { valid: false, reason };
+      }
+
+      throw new Error(`verify_unexpected_response: HTTP ${response.status} from ${facilitatorUrl}`);
     } finally {
       clearTimeout(timeoutId);
     }

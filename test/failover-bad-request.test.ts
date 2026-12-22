@@ -87,4 +87,29 @@ describe("FailoverClient and requests a facilitator cannot read", () => {
     expect(client.getHealthyFacilitators()).toEqual([facilitator.url]);
     expect(facilitator.settles()).toBe(0);
   });
+
+  it("returns an oversized verify request as invalid without failing over", async () => {
+    const first = await hydra(64);
+    const second = await hydra(64);
+    servers.push(first.server, second.server);
+
+    client = new FailoverClient({
+      facilitators: [first.url, second.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const failovers: unknown[] = [];
+    client.on("failover", (event) => failovers.push(event));
+
+    const oversized = { x402Version: 1, padding: "x".repeat(200) } as unknown as PaymentPayload;
+    for (let i = 0; i < 3; i++) {
+      expect(await client.verify(oversized)).toEqual({ valid: false, reason: "payload_too_large" });
+    }
+
+    expect(failovers).toEqual([]);
+    expect(client.getHealthyFacilitators()).toEqual([first.url, second.url]);
+  });
 });
