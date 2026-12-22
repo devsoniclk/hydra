@@ -5,6 +5,8 @@ import { FailoverClient } from "../client/failover.js";
 import { createApp } from "../facilitator/server.js";
 import { SettleEndpoint } from "../facilitator/settle-endpoint.js";
 import { ReceiptGenerator } from "../facilitator/receipts.js";
+import { VerifyModule } from "../facilitator/verify.js";
+import type { PublicClient } from "viem";
 import type { PaymentPayload } from "../facilitator/types.js";
 
 /** A Hydra facilitator over HTTP, with modules that never reach a chain */
@@ -111,5 +113,56 @@ describe("FailoverClient and requests a facilitator cannot read", () => {
 
     expect(failovers).toEqual([]);
     expect(client.getHealthyFacilitators()).toEqual([first.url, second.url]);
+  });
+
+  it("posts a payment whose nonce or payer is not text instead of throwing", async () => {
+    // Hydra's own verification, which refuses these fields before any chain
+    // call, so neither client below is ever used
+    const verifyModule = new VerifyModule({
+      client: {} as PublicClient,
+      solanaRpc: { call: async () => { throw new Error("no chain in this test"); } },
+    });
+    const receiptGenerator = new ReceiptGenerator();
+    const settleEndpoint = new SettleEndpoint({
+      verifyModule,
+      settleModule: { settle: async () => ({ success: true, txHash: "0xok", outcome: "settled" as const }) },
+      receiptGenerator,
+    });
+    const app = createApp({ verifyModule, settleEndpoint, receiptGenerator });
+    const server = await new Promise<ServerType>((resolve) => {
+      const started = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" }, () => resolve(started));
+    });
+    servers.push(server);
+    const { port } = server.address() as AddressInfo;
+
+    client = new FailoverClient({
+      facilitators: [`http://127.0.0.1:${port}`],
+      healthcheckMs: 60_000,
+      maxRetries: 1,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const now = Math.floor(Date.now() / 1000);
+    const authorization = {
+      from: "0x1234567890abcdef1234567890abcdef12345678",
+      to: "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd",
+      value: "1000000",
+      validAfter: String(now - 60),
+      validBefore: String(now + 300),
+      nonce: "0x" + "00".repeat(31) + "0b",
+    };
+    for (const odd of [{ nonce: 11 }, { from: { address: authorization.from } }]) {
+      const payment = {
+        x402Version: 1,
+        scheme: "exact",
+        network: "base",
+        payload: { signature: "0x" + "a".repeat(130), authorization: { ...authorization, ...odd } },
+      } as unknown as PaymentPayload;
+
+      const result = await client.settle(payment);
+      expect(result.success).toBe(false);
+      expect(result.error).toBe("verification_failed: invalid_authorization");
+    }
   });
 });

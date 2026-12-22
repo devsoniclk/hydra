@@ -578,7 +578,11 @@ export class FailoverClient extends EventEmitter {
  */
 function authorizationKey(payload: PaymentPayload): string | undefined {
   const auth = payload.payload?.authorization;
-  if (!auth?.nonce || !auth.from) return undefined;
+  // A payer can put anything in X-PAYMENT. A nonce or payer that is not text
+  // made settle throw "toLowerCase is not a function" before any facilitator
+  // was asked; the facilitator rejects such a payment with a 402 instead.
+  if (typeof auth?.nonce !== "string" || typeof auth.from !== "string") return undefined;
+  if (!auth.nonce || !auth.from) return undefined;
   return `${payload.network}:${auth.from.toLowerCase()}:${auth.nonce.toLowerCase()}`;
 }
 
