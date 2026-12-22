@@ -155,7 +155,11 @@ export class FailoverClient extends EventEmitter {
     requirements?: PaymentRequirements,
   ): Promise<SettleResult> {
     const key = authorizationKey(payload);
-    const known = key ? this.lookupSettle(key) : undefined;
+    const record = key ? this.lookupSettle(key) : undefined;
+    // Only an exact retry is answered from memory, as the facilitator does. A
+    // different payment reusing the nonce goes to a facilitator, which
+    // rejects it, rather than being handed the first payment's result.
+    const known = record && sameAuthorization(record.payload, payload) ? record : undefined;
 
     if (known) {
       // The first result is answered without asking a facilitator again, so
@@ -534,6 +538,29 @@ function authorizationKey(payload: PaymentPayload): string | undefined {
   const auth = payload.payload?.authorization;
   if (!auth?.nonce || !auth.from) return undefined;
   return `${payload.network}:${auth.from.toLowerCase()}:${auth.nonce.toLowerCase()}`;
+}
+
+/**
+ * True when two payloads carry the same authorization, not merely the same nonce
+ */
+function sameAuthorization(a: PaymentPayload, b: PaymentPayload): boolean {
+  const left = a.payload?.authorization;
+  const right = b.payload?.authorization;
+  if (!left || !right) return false;
+
+  const same = (x: unknown, y: unknown) =>
+    String(x ?? "").toLowerCase() === String(y ?? "").toLowerCase();
+
+  return (
+    a.network === b.network &&
+    same(left.from, right.from) &&
+    same(left.to, right.to) &&
+    same(left.value, right.value) &&
+    same(left.validAfter, right.validAfter) &&
+    same(left.validBefore, right.validBefore) &&
+    same(left.nonce, right.nonce) &&
+    String(a.payload?.signature ?? "") === String(b.payload?.signature ?? "")
+  );
 }
 
 /**
