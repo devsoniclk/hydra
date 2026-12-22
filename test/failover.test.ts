@@ -546,4 +546,65 @@ describe("FailoverClient settlement safety", () => {
     expect(settled.success).toBe(true);
     expect(settled.txHash).toBe("0xsecond");
   });
+
+  it("retries a facilitator once its circuit breaker has run out", async () => {
+    let calls = 0;
+    const facilitator = await stub((_request, respond) => {
+      calls++;
+      if (calls <= 3) {
+        respond(500, {
+          success: false,
+          error: "base_settlement_error: insufficient funds for gas",
+          outcome: "not_broadcast",
+          retryable: true,
+        });
+      } else {
+        respond(200, { success: true, txHash: "0xback", outcome: "settled" });
+      }
+    });
+
+    client = new FailoverClient({
+      facilitators: [facilitator.url],
+      healthcheckMs: 60_000,
+      circuitBreakerDurationMs: 50,
+      maxRetries: 1,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    for (let i = 0; i < 3; i++) {
+      expect((await client.settle(mockPayment)).success).toBe(false);
+    }
+    expect(client.getHealthyFacilitators()).toEqual([]);
+
+    // No health check runs in this window; the breaker alone decides
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(client.getHealthyFacilitators()).toEqual([facilitator.url]);
+
+    const recovered: unknown[] = [];
+    client.on("recovery", (event) => recovered.push(event));
+    const result = await client.settle(mockPayment);
+    expect(result.success).toBe(true);
+    expect(recovered).toEqual([{ facilitator: facilitator.url }]);
+  });
+
+  it("reopens the breaker at once when the retried facilitator fails again", async () => {
+    client = new FailoverClient({
+      facilitators: ["http://127.0.0.1:1"],
+      healthcheckMs: 60_000,
+      circuitBreakerDurationMs: 50,
+      maxRetries: 1,
+      timeout: 500,
+      settleTimeout: 500,
+    });
+
+    for (let i = 0; i < 3; i++) await client.settle(mockPayment);
+    expect(client.getHealthyFacilitators()).toEqual([]);
+
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(client.getHealthyFacilitators()).toEqual(["http://127.0.0.1:1"]);
+
+    await client.settle(mockPayment);
+    expect(client.getHealthyFacilitators()).toEqual([]);
+  });
 });
