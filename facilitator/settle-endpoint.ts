@@ -121,7 +121,10 @@ export class SettleEndpoint {
     const key = authorizationKey(paymentPayload);
     const running = key ? this.inFlight.get(key) : undefined;
     if (running && sameAuthorization(running.payload, paymentPayload)) {
-      return this.refuseUnmet(paymentPayload, request?.paymentRequirements) ?? running.promise;
+      return (
+        this.refuseUnmet(paymentPayload, request?.paymentRequirements) ??
+        running.promise.then(markRepeat)
+      );
     }
 
     const promise = this.process(paymentPayload, key, request?.paymentRequirements);
@@ -148,7 +151,7 @@ export class SettleEndpoint {
       if (known && sameAuthorization(known.payload, paymentPayload)) {
         const refused = this.refuseUnmet(paymentPayload, requirements);
         if (refused) return refused;
-        return this.respond(await this.refresh(known), key, known.payload);
+        return markRepeat(this.respond(await this.refresh(known), key, known.payload));
       }
 
       // Verify first, as before
@@ -406,4 +409,15 @@ function toWireResult(result: SettleResult): Record<string, unknown> {
   }
   if (result.retryable !== undefined) body.retryable = result.retryable;
   return body;
+}
+
+/**
+ * Mark an answer given to a repeat of a payment this endpoint already took
+ *
+ * The answer is the first attempt's, success included, so without the mark a
+ * resource server could not tell a replayed X-PAYMENT header from a new
+ * payment and would serve the request again for the same money.
+ */
+function markRepeat(response: SettleResponse): SettleResponse {
+  return { ...response, body: { ...response.body, repeat: true } };
 }

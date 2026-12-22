@@ -78,6 +78,12 @@ export interface SettleResult {
   mayHaveBroadcast?: boolean;
   /** True when re-sending the same payment cannot hide a transfer that landed. */
   retryable?: boolean;
+  /**
+   * True when this answers a payment that was already settled or sent, with
+   * the first attempt's result. It is not a new payment, so a resource server
+   * should not grant access for it a second time.
+   */
+  repeat?: boolean;
 }
 
 /** State of a hash this facilitator already broadcast, checked without waiting */

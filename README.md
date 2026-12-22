@@ -80,12 +80,18 @@ authorization's `validBefore`. A repeat is still checked against the
 does not meet them, so a payment made to one resource server is never reported
 as settled to another.
 
+An answer given to a repeat carries `repeat: true`. It reports the payment the
+resource server may already have served, not a new one, so grant access once
+per payment: a server that serves every successful settle would serve a
+replayed `X-PAYMENT` header again for the same money.
+
 `FailoverClient` reads this. It moves to the next facilitator only when the
 facilitator says nothing was broadcast, or refuses with a 4xx. A 5xx with no
 outcome, a 202, or its own timeout stops the failover and returns the hash,
 because the same authorization can only settle once and a second facilitator
 would just fail on the nonce. An exact retry of a payment that settled or is
-pending returns the first result rather than posting it again.
+pending returns the first result, marked `repeat: true`, rather than posting it
+again.
 
 The client's `settleTimeout` (default 60s) has to outlast the facilitator's
 receipt wait, or the client aborts a settlement the facilitator is still
