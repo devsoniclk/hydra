@@ -39,7 +39,8 @@ interface PendingPayment {
   payload: PaymentPayload;
   requirements?: PaymentRequirements;
   index: number;
-  key: string;
+  /** Missing when the payload has no text payer and nonce to track */
+  key?: string;
 }
 
 export class BatchSettler {
@@ -88,13 +89,13 @@ export class BatchSettler {
    * When the batch fills up, its results go to onFlush.
    */
   async addPayment(payload: PaymentPayload, requirements?: PaymentRequirements): Promise<number> {
-    const key = replayKey(payload);
-    if (this.active.has(key)) {
+    const key = batchKey(payload);
+    if (key !== undefined && this.active.has(key)) {
       throw new Error("duplicate_nonce_in_batch");
     }
 
     const index = this.nextIndex++;
-    this.active.add(key);
+    if (key !== undefined) this.active.add(key);
     this.pending.push({ payload, requirements, index, key });
 
     if (this.pending.length >= this.batchSize) {
@@ -132,7 +133,7 @@ export class BatchSettler {
     try {
       return await this.verifyAndSettle(item);
     } finally {
-      this.active.delete(item.key);
+      if (item.key !== undefined) this.active.delete(item.key);
     }
   }
 
@@ -203,7 +204,20 @@ export class BatchSettler {
       clearInterval(this.flushTimer);
       this.flushTimer = null;
     }
-    for (const item of this.pending) this.active.delete(item.key);
+    for (const item of this.pending) {
+      if (item.key !== undefined) this.active.delete(item.key);
+    }
     this.pending = [];
   }
+}
+
+/**
+ * The key a queued payment is tracked under, or undefined when its payer or
+ * nonce is not text. replayKey threw a TypeError on such a payload before it
+ * was verified; it is queued instead and verification refuses it.
+ */
+function batchKey(payload: PaymentPayload): string | undefined {
+  const auth = payload?.payload?.authorization;
+  if (typeof auth?.from !== "string" || typeof auth.nonce !== "string") return undefined;
+  return replayKey(payload);
 }
