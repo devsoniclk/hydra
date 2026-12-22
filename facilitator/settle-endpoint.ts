@@ -284,6 +284,9 @@ export class SettleEndpoint {
     payload: PaymentPayload,
   ): SettleResponse {
     if (key && result.txHash) {
+      this.prune();
+      // Re-inserted rather than updated, so the map stays in expiry order
+      this.records.delete(key);
       this.records.set(key, {
         result,
         payload,
@@ -315,6 +318,23 @@ export class SettleEndpoint {
     }
 
     return { status: 500, body };
+  }
+
+  /**
+   * Drop records that have expired
+   *
+   * A record used to be removed only when the same authorization was looked
+   * up again after it expired, which almost never happens, so every payment
+   * the process settled stayed in memory for its whole life. Every record gets
+   * the same TTL and is inserted at the end, so the oldest are at the front
+   * and the sweep stops at the first live one.
+   */
+  private prune(): void {
+    const now = this.now();
+    for (const [key, record] of this.records) {
+      if (record.expiresAt > now) break;
+      this.records.delete(key);
+    }
   }
 
   private lookup(key: string): SettleRecord | undefined {

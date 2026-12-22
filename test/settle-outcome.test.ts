@@ -346,6 +346,47 @@ describe("SettleEndpoint", () => {
     expect(calls.settle).toBe(1);
   });
 
+  it("forgets expired settlements instead of keeping every one in memory", async () => {
+    let clock = 0;
+    let settles = 0;
+    const endpoint = new SettleEndpoint({
+      verifyModule: { verifyPayment: async () => ({ valid: true }) },
+      settleModule: {
+        settle: async () => {
+          settles++;
+          return { success: true, txHash: `0x${settles}`, outcome: "settled" };
+        },
+      },
+      receiptGenerator: new ReceiptGenerator(),
+      recordTtlMs: 1000,
+      now: () => clock,
+    });
+    const withNonce = (n: number): PaymentPayload => ({
+      ...payment,
+      payload: {
+        ...payment.payload,
+        authorization: {
+          ...payment.payload.authorization,
+          nonce: "0x" + n.toString(16).padStart(64, "0"),
+        },
+      },
+    });
+
+    for (let n = 1; n <= 50; n++) {
+      await endpoint.handle({ paymentPayload: withNonce(n) });
+      clock += 100;
+    }
+
+    // Only the payments settled in the last second are still remembered
+    const records = (endpoint as unknown as { records: Map<string, unknown> }).records;
+    expect(records.size).toBe(10);
+
+    // and a recent one is still answered from its record
+    const repeat = await endpoint.handle({ paymentPayload: withNonce(50) });
+    expect(repeat.body.txHash).toBe("0x50");
+    expect(settles).toBe(50);
+  });
+
   it("re-checks a pending transfer and reports it settled once it lands", async () => {
     const { endpoint, calls } = endpointWith({
       settle: async () => pendingResult,
