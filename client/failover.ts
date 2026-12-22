@@ -483,10 +483,14 @@ export class FailoverClient extends EventEmitter {
 
   /**
    * Health check all facilitators
+   *
+   * Bounded by the configured timeout, as FailoverConfig documents. A fixed
+   * five seconds used to apply whatever timeout was set, so a /health that
+   * answered after the timeout still brought a facilitator back.
    */
   private async checkHealth(url: string): Promise<boolean> {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
       const response = await fetch(`${url}/health`, {
