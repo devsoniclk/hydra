@@ -110,6 +110,8 @@ Hydra needs no key of its own there. The payload carries it like this:
 - `authorization.to`: the recipient's wallet. Hydra checks on chain that the destination token account belongs to it and holds USDC
 - `authorization.value`: the amount in base units (6 decimals)
 - `authorization.nonce`: the transaction id, which is the transaction's first signature in base58
+- `authorization.validBefore`: required, a unix time in seconds after which Hydra refuses the payment. The chain drops the transaction on its own once its blockhash expires
+- `authorization.validAfter`: optional, a unix time in seconds before which Hydra refuses the payment
 
 The transaction may hold one SPL Token `TransferChecked` of USDC and optional
 ComputeBudget instructions, and nothing else. Address lookup tables are refused.
