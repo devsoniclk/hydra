@@ -24,7 +24,6 @@ interface PaymentRequest {
   paymentRequirements?: PaymentRequirements;
 }
 
-const PORT = parseInt(process.env.PORT ?? "8402", 10);
 const RPC_URL = process.env.RPC_URL ?? "https://mainnet.base.org";
 
 /**
@@ -85,6 +84,29 @@ export function parseMaxBodyBytes(raw: string | undefined): number {
 
 /** A batch of a few hundred payments fits comfortably; anything bigger is refused */
 export const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
+
+/**
+ * Read PORT, refusing anything that is not a TCP port number
+ *
+ * parseInt turned an empty PORT into NaN, which crashed the listen call with
+ * a Node stack trace, and read "8402abc" as 8402 without a word.
+ */
+export function parsePort(raw: string | undefined): number {
+  if (raw === undefined || raw === "") return 8402;
+  if (!/^\d+$/.test(raw) || Number(raw) < 1 || Number(raw) > 65535) {
+    throw new Error(`PORT must be a whole number from 1 to 65535, got "${raw}"`);
+  }
+  return Number(raw);
+}
+
+const PORT = (() => {
+  try {
+    return parsePort(process.env.PORT);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  }
+})();
 
 const SETTLER_KEY = (() => {
   try {
