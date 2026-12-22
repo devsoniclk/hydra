@@ -621,6 +621,30 @@ describe("POST /settle", () => {
     expect(header).toBeTruthy();
     expect(new ReceiptGenerator().decodeHeader(header!).transaction).toBe("0xfeed");
   });
+
+  it("names the scheme of the payment in the receipt", async () => {
+    const upto: PaymentPayload = { ...payment, scheme: "upto" };
+    const { endpoint } = endpointWith({
+      settle: async () => ({
+        success: true,
+        txHash: "0xfeed",
+        proof: {
+          transaction: "0xfeed",
+          network: "base",
+          payer: upto.payload.authorization.from,
+          payee: upto.payload.authorization.to,
+          amount: "1000000",
+          timestamp: 1700000000,
+        },
+        outcome: "settled",
+      }),
+    });
+
+    const response = await endpoint.handle({ paymentPayload: upto });
+
+    expect(response.status).toBe(200);
+    expect(new ReceiptGenerator().decodeHeader(response.header!).scheme).toBe("upto");
+  });
 });
 
 describe("BaseSettler with viem's own submission errors", () => {
