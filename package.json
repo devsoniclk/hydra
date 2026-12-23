@@ -33,7 +33,7 @@
   "license": "MIT",
   "dependencies": {
     "@hono/node-server": "^2.1.13",
-    "hono": "^4.13.27",
+    "hono": "^5.0.3",
     "viem": "^2.58.14"
   },
   "devDependencies": {
