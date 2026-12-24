@@ -61,7 +61,10 @@ export class SettleModule {
 
     // Initialize Base settler if key is available
     if (options.base || settlerKey) {
+      // Spread first so the rest of the Base options, such as injected
+      // clients, reach the settler instead of being dropped.
       this.baseSettler = new BaseSettler({
+        ...options.base,
         rpcUrl: options.base?.rpcUrl ?? rpcUrl,
         privateKey: options.base?.privateKey ?? settlerKey!,
         receiptTimeoutMs: options.receiptTimeoutMs ?? options.base?.receiptTimeoutMs,
@@ -104,18 +107,18 @@ export class SettleModule {
     switch (payload.network) {
       case "base":
         if (!this.baseSettler) {
-          return { success: false, error: "base_settler_not_configured" };
+          return notBroadcast("base_settler_not_configured");
         }
         return this.baseSettler.settle(payload);
 
       case "solana":
         if (!this.solanaSettler) {
-          return { success: false, error: "solana_settler_not_configured" };
+          return notBroadcast("solana_settler_not_configured");
         }
         return this.solanaSettler.settle(payload);
 
       default:
-        return { success: false, error: `unsupported_network: ${payload.network}` };
+        return notBroadcast(`unsupported_network: ${payload.network}`);
     }
   }
 
@@ -137,4 +140,22 @@ export class SettleModule {
     }
     return undefined;
   }
+}
+
+/**
+ * A payment this module refused before sending anything
+ *
+ * Without an outcome, /settle answered a facilitator running without a
+ * settler with a bare 500, which the failover client reads as a transfer that
+ * may have been broadcast, so it stopped instead of trying the next
+ * facilitator, and /settle recorded the nonce as spent.
+ */
+function notBroadcast(error: string): SettleResult {
+  return {
+    success: false,
+    error,
+    outcome: "not_broadcast",
+    mayHaveBroadcast: false,
+    retryable: true,
+  };
 }

@@ -185,6 +185,20 @@ describe("VerifyModule on Solana", () => {
     expect(result.reason).toMatch(/^simulation_failed/);
   });
 
+  it("marks a check the RPC could not answer as retryable", async () => {
+    const tx = buildPaymentTx({ payer, destination, amount: 1_000_000n });
+    const verifier = new VerifyModule({
+      solanaRpc: healthyRpc({
+        getAccountInfo: () => {
+          throw new Error("solana rpc http 503");
+        },
+      }),
+    });
+    const result = await verifier.verifyPayment(payment(tx.base64, tx.txId));
+    expect(result.valid).toBe(false);
+    expect(result.retryable).toBe(true);
+  });
+
   it("no longer accepts any 64 characters as a payment", async () => {
     const verifier = new VerifyModule({ solanaRpc: healthyRpc() });
     const result = await verifier.verifyPayment(payment("A".repeat(64), "nonce"));

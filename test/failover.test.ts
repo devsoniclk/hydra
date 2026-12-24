@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { createServer, type Server } from "node:http";
 import { FailoverClient } from "../client/failover.js";
-import type { PaymentPayload } from "../facilitator/types.js";
+import type { PaymentPayload, PaymentRequirements } from "../facilitator/types.js";
 
 // Mock payment payload
 const mockPayment: PaymentPayload = {
@@ -392,6 +392,67 @@ describe("FailoverClient settlement safety", () => {
     expect(result.txHash).toBe("0xok");
   });
 
+  const requirements: PaymentRequirements = {
+    scheme: "exact",
+    network: "base",
+    maxAmountRequired: "1000000",
+    payTo: mockPayment.payload.authorization.to,
+  };
+
+  it("sends the resource server's requirements with settle and verify", async () => {
+    const facilitator = await stub((request, respond) =>
+      request.path === "/verify"
+        ? respond(200, { valid: true })
+        : respond(200, { success: true, txHash: "0xfirst", outcome: "settled" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [facilitator.url],
+      healthcheckMs: 60_000,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    await client.verify(mockPayment, requirements);
+    await client.settle(mockPayment, requirements);
+
+    const sent = facilitator.requests.filter((request) => request.path !== "/health");
+    expect(sent.map((request) => request.path)).toEqual(["/verify", "/settle"]);
+    for (const request of sent) {
+      expect(request.body).toEqual({ paymentPayload: mockPayment, paymentRequirements: requirements });
+    }
+  });
+
+  it("does not report a remembered payment as settled for requirements it does not meet", async () => {
+    const facilitator = await stub((_request, respond) =>
+      respond(200, { success: true, txHash: "0xfirst", outcome: "settled" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [facilitator.url],
+      healthcheckMs: 60_000,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const first = await client.settle(mockPayment, requirements);
+    expect(first.success).toBe(true);
+
+    const otherPayee = await client.settle(mockPayment, {
+      ...requirements,
+      payTo: "0x9999999999999999999999999999999999999999",
+    });
+    expect(otherPayee).toEqual({ success: false, error: "verification_failed: recipient_mismatch" });
+
+    const higherPrice = await client.settle(mockPayment, { ...requirements, maxAmountRequired: "2000000" });
+    expect(higherPrice).toEqual({ success: false, error: "verification_failed: insufficient_amount" });
+
+    const retry = await client.settle(mockPayment, requirements);
+    expect(retry.success).toBe(true);
+    expect(retry.txHash).toBe("0xfirst");
+    expect(settleRequests(facilitator)).toHaveLength(1);
+  });
+
   it("returns a rejected payload without asking another facilitator", async () => {
     const rejected = await stub((_request, respond) =>
       respond(402, { success: false, error: "verification_failed: nonce_already_used" }),
@@ -413,5 +474,252 @@ describe("FailoverClient settlement safety", () => {
     expect(result.success).toBe(false);
     expect(result.error).toContain("verification_failed");
     expect(settleRequests(next)).toHaveLength(0);
+  });
+  it("does not take a facilitator out of rotation for rejecting bad payments", async () => {
+    const facilitator = await stub((_request, respond) =>
+      respond(402, { success: false, error: "verification_failed: authorization_expired" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [facilitator.url],
+      healthcheckMs: 60_000,
+      maxRetries: 1,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const failovers: unknown[] = [];
+    client.on("failover", (event) => failovers.push(event));
+
+    for (let i = 0; i < 3; i++) {
+      const result = await client.settle({
+        ...mockPayment,
+        payload: {
+          ...mockPayment.payload,
+          authorization: {
+            ...mockPayment.payload.authorization,
+            nonce: "0x" + "00".repeat(31) + String(10 + i),
+          },
+        },
+      });
+      expect(result.error).toContain("verification_failed");
+    }
+
+    expect(client.getHealthyFacilitators()).toEqual([facilitator.url]);
+    expect(failovers).toHaveLength(0);
+  });
+
+  it("tries the next facilitator when one cannot reach the chain to verify", async () => {
+    const unavailable = await stub((request, respond) =>
+      request.path === "/verify"
+        ? respond(503, {
+            valid: false,
+            reason: "evm_verification_error: HTTP request failed",
+            retryable: true,
+          })
+        : respond(503, {
+            success: false,
+            error: "verification_unavailable: evm_verification_error: HTTP request failed",
+            outcome: "not_broadcast",
+            mayHaveBroadcast: false,
+            retryable: true,
+          }),
+    );
+    const working = await stub((request, respond) =>
+      request.path === "/verify"
+        ? respond(200, { valid: true })
+        : respond(200, { success: true, txHash: "0xsecond", outcome: "settled" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [unavailable.url, working.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const verified = await client.verify(mockPayment);
+    expect(verified).toEqual({ valid: true });
+
+    const settled = await client.settle(mockPayment);
+    expect(settled.success).toBe(true);
+    expect(settled.txHash).toBe("0xsecond");
+  });
+
+  it("retries a facilitator once its circuit breaker has run out", async () => {
+    let calls = 0;
+    const facilitator = await stub((_request, respond) => {
+      calls++;
+      if (calls <= 3) {
+        respond(500, {
+          success: false,
+          error: "base_settlement_error: insufficient funds for gas",
+          outcome: "not_broadcast",
+          retryable: true,
+        });
+      } else {
+        respond(200, { success: true, txHash: "0xback", outcome: "settled" });
+      }
+    });
+
+    client = new FailoverClient({
+      facilitators: [facilitator.url],
+      healthcheckMs: 60_000,
+      circuitBreakerDurationMs: 50,
+      maxRetries: 1,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    for (let i = 0; i < 3; i++) {
+      expect((await client.settle(mockPayment)).success).toBe(false);
+    }
+    expect(client.getHealthyFacilitators()).toEqual([]);
+
+    // No health check runs in this window; the breaker alone decides
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(client.getHealthyFacilitators()).toEqual([facilitator.url]);
+
+    const recovered: unknown[] = [];
+    client.on("recovery", (event) => recovered.push(event));
+    const result = await client.settle(mockPayment);
+    expect(result.success).toBe(true);
+    expect(recovered).toEqual([{ facilitator: facilitator.url }]);
+  });
+
+  it("reopens the breaker at once when the retried facilitator fails again", async () => {
+    client = new FailoverClient({
+      facilitators: ["http://127.0.0.1:1"],
+      healthcheckMs: 60_000,
+      circuitBreakerDurationMs: 50,
+      maxRetries: 1,
+      timeout: 500,
+      settleTimeout: 500,
+    });
+
+    for (let i = 0; i < 3; i++) await client.settle(mockPayment);
+    expect(client.getHealthyFacilitators()).toEqual([]);
+
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(client.getHealthyFacilitators()).toEqual(["http://127.0.0.1:1"]);
+
+    await client.settle(mockPayment);
+    expect(client.getHealthyFacilitators()).toEqual([]);
+  });
+
+  it("accepts facilitator URLs written with a trailing slash", async () => {
+    const facilitator = await stub((request, respond) =>
+      request.path === "/verify"
+        ? respond(200, { valid: true })
+        : request.path === "/settle"
+          ? respond(200, { success: true, txHash: "0xslash", outcome: "settled" })
+          : respond(404, { error: "not_found" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [`${facilitator.url}/`],
+      healthcheckMs: 60_000,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    expect(await client.verify(mockPayment)).toEqual({ valid: true });
+    expect((await client.settle(mockPayment)).txHash).toBe("0xslash");
+    expect(facilitator.requests.map((request) => request.path)).toEqual(["/verify", "/settle"]);
+    expect(client.getHealthyFacilitators()).toEqual([facilitator.url]);
+  });
+
+  it("moves on from a refusal whose error is an object instead of calling it indeterminate", async () => {
+    // How many API gateways answer a rate limited request
+    const limited = await stub((_request, respond) =>
+      respond(429, { error: { code: 429, message: "Too many requests" } }),
+    );
+    const working = await stub((_request, respond) =>
+      respond(200, { success: true, txHash: "0xsecond", outcome: "settled" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [limited.url, working.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const failovers: Array<{ from: string; to: string; error: string }> = [];
+    client.on("failover", (event) => failovers.push(event));
+
+    const result = await client.settle(mockPayment);
+
+    expect(result.success).toBe(true);
+    expect(result.txHash).toBe("0xsecond");
+    expect(failovers).toEqual([
+      { from: limited.url, to: working.url, error: "Too many requests" },
+    ]);
+  });
+
+  it("does not take a body that is not an object for a settle result", async () => {
+    const empty = await stub((_request, respond) => respond(429, null));
+    const working = await stub((_request, respond) =>
+      respond(200, { success: true, txHash: "0xsecond", outcome: "settled" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [empty.url, working.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    const result = await client.settle(mockPayment);
+
+    expect(result.success).toBe(true);
+    expect(result.txHash).toBe("0xsecond");
+  });
+
+  it("asks the next facilitator when a verify answer has no verdict", async () => {
+    // A rate limiter in front of a facilitator, and a URL that is not one
+    for (const [status, body] of [
+      [429, { error: "rate_limited" }],
+      [404, { error: "not_found" }],
+    ] as const) {
+      const broken = await stub((_request, respond) => respond(status, body));
+      const working = await stub((_request, respond) => respond(200, { valid: true }));
+
+      client = new FailoverClient({
+        facilitators: [broken.url, working.url],
+        healthcheckMs: 60_000,
+        maxRetries: 2,
+        timeout: 1000,
+        settleTimeout: 2000,
+      });
+
+      const failovers: Array<{ from: string; to: string }> = [];
+      client.on("failover", ({ from, to }) => failovers.push({ from, to }));
+
+      expect(await client.verify(mockPayment)).toEqual({ valid: true });
+      expect(failovers).toEqual([{ from: broken.url, to: working.url }]);
+      client.destroy();
+    }
+  });
+
+  it("still returns a rejected payment from verify without failing over", async () => {
+    const rejecting = await stub((_request, respond) =>
+      respond(402, { valid: false, reason: "insufficient_amount" }),
+    );
+    const other = await stub((_request, respond) => respond(200, { valid: true }));
+
+    client = new FailoverClient({
+      facilitators: [rejecting.url, other.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+      settleTimeout: 2000,
+    });
+
+    expect(await client.verify(mockPayment)).toEqual({ valid: false, reason: "insufficient_amount" });
+    expect(other.requests).toEqual([]);
   });
 });

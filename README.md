@@ -24,7 +24,9 @@ Implements the full x402 verify + settle flow for Base/USDC (EIP-3009), Solana/U
 ## Failover client
 
 ```typescript
-// Not published to npm. From a clone, import it directly:
+// Not published to npm. From a clone, import it directly, or after
+// `npm run build` install the clone as a dependency and import "hydra"
+// (the facilitator modules are at "hydra/facilitator"):
 import { FailoverClient } from "./client/index.js";
 
 const client = new FailoverClient({
@@ -42,8 +44,14 @@ client.on("failover", ({ from, to, error }) => {
   console.log(`failover: ${from} → ${to}`);
 });
 
-const result = await client.settle(paymentPayload);
+// paymentRequirements is what this resource server charges: scheme, network,
+// maxAmountRequired, payTo and optionally asset
+const result = await client.settle(paymentPayload, paymentRequirements);
 ```
+
+Pass your `paymentRequirements` to `settle` and `verify`, as with the HTTP API
+below: without them the facilitator cannot tell whether the payment goes to you
+or covers your price.
 
 The router runs health checks on all configured facilitators and maintains a circuit breaker per endpoint. Failed facilitators get removed from rotation and retried after `circuitBreakerDurationMs`.
 
@@ -65,14 +73,28 @@ result that has a hash carries it, failures included.
 A facilitator remembers each authorization nonce it broadcast, so the same
 payment sent twice answers with the first attempt's result instead of submitting
 a second transfer, and it turns into `settled` if the receipt has landed in the
-meantime.
+meantime. Nonces are tracked per network and payer, since EIP-3009 only needs a
+nonce to be unique for one payer, and each is kept at least until the
+authorization's `validBefore`. A repeat is still checked against the
+`paymentRequirements` it comes with, and refused with `402` when the payment
+does not meet them, so a payment made to one resource server is never reported
+as settled to another.
+
+An answer given to a repeat carries `repeat: true`. It reports the payment the
+resource server may already have served, not a new one, so grant access once
+per payment: a server that serves every successful settle would serve a
+replayed `X-PAYMENT` header again for the same money.
 
 `FailoverClient` reads this. It moves to the next facilitator only when the
-facilitator says nothing was broadcast, or refuses with a 4xx. A 5xx with no
+facilitator says nothing was broadcast, or refuses with a 4xx. A refusal of the
+payment (`402`) or of the request itself (`400`, `413`) is returned to the
+caller instead, since every facilitator would refuse it the same way, and it
+does not count against the facilitator's circuit breaker. A 5xx with no
 outcome, a 202, or its own timeout stops the failover and returns the hash,
 because the same authorization can only settle once and a second facilitator
 would just fail on the nonce. An exact retry of a payment that settled or is
-pending returns the first result rather than posting it again.
+pending returns the first result, marked `repeat: true`, rather than posting it
+again.
 
 The client's `settleTimeout` (default 60s) has to outlast the facilitator's
 receipt wait, or the client aborts a settlement the facilitator is still
@@ -88,6 +110,8 @@ Hydra needs no key of its own there. The payload carries it like this:
 - `authorization.to`: the recipient's wallet. Hydra checks on chain that the destination token account belongs to it and holds USDC
 - `authorization.value`: the amount in base units (6 decimals)
 - `authorization.nonce`: the transaction id, which is the transaction's first signature in base58
+- `authorization.validBefore`: required, a unix time in seconds after which Hydra refuses the payment. The chain drops the transaction on its own once its blockhash expires
+- `authorization.validAfter`: optional, a unix time in seconds before which Hydra refuses the payment
 
 The transaction may hold one SPL Token `TransferChecked` of USDC and optional
 ComputeBudget instructions, and nothing else. Address lookup tables are refused.
@@ -148,6 +172,10 @@ may already be on chain. Only an authorization refusal (`401`/`403`) is
 
 Both take `{ paymentPayload, paymentRequirements }`. Send `paymentRequirements` (`scheme`, `network`, `maxAmountRequired`, `payTo`, optional `asset`) from the resource server: it is the only part that says who must be paid and how much, and Hydra rejects a payment that goes elsewhere (`recipient_mismatch`) or pays less (`insufficient_amount`). Without it Hydra checks only that the payload is consistent, so the resource server has to compare `to` and `value` itself.
 
+A body that is not a JSON object gets `400` with `invalid_json`, and one over `MAX_BODY_BYTES` gets `413`, so a caller can tell a request it must fix from a server error worth retrying.
+
+When Hydra cannot reach its RPC to check a payment, that is its own outage and not a verdict on the payment: `/verify` answers `503` with `retryable: true`, and `/settle` answers `503` with `outcome: "not_broadcast"` and `retryable: true`. `FailoverClient` then asks the next facilitator instead of rejecting the payment.
+
 `GET /health` — uptime + version check for load balancers and the failover client.
 
 ## Config
@@ -156,12 +184,13 @@ Both take `{ paymentPayload, paymentRequirements }`. Send `paymentRequirements` 
 |---|---|---|
 | `PORT` | `8402` | Listen port |
 | `RPC_URL` | `https://mainnet.base.org` | EVM RPC |
-| `SETTLER_KEY` | required | Private key for settlement |
+| `SETTLER_KEY` | — | Private key (`0x` and 64 hex characters) of the account that sends Base settlements and pays their gas. Without it Hydra runs verify only: `/verify` works, and `/settle` answers a Base payment with `500`, `outcome: "not_broadcast"` and `retryable: true`, so `FailoverClient` moves on to the next facilitator. Solana settlement does not use it |
 | `SOLANA_RPC_URL` | — | Solana RPC. Settling Solana payments is off until it is set; verify falls back to the public mainnet RPC |
 | `CASPER_FACILITATOR_URL` | — | Casper x402 facilitator. Casper payments are refused until it is set |
 | `CASPER_FACILITATOR_API_KEY` | — | Access token for that facilitator, sent as the `Authorization` header. CSPR.cloud requires one |
 | `CASPER_WCSPR_CONTRACT` | — | CEP-18 contract package hash. When set, Casper requirements naming any other asset are refused |
 | `RECEIPT_TIMEOUT_MS` | `30000` | How long `/settle` waits for a receipt before answering `202` with the hash |
+| `MAX_BODY_BYTES` | `262144` | Largest request body `/verify` and `/settle` accept; bigger ones get `413` |
 
 The startup log shows only the scheme and host of each RPC URL, because hosted
 providers put the API key in the URL.

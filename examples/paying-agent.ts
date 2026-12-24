@@ -6,15 +6,21 @@
  * 2. Create a payment payload
  * 3. Send payment with the request
  * 4. Handle the response
+ *
+ * The agent never settles. The resource server settles the payment it is
+ * sent, so a payment the agent settled itself would reach the server already
+ * spent, and a server using another facilitator would refuse it.
  */
 
 import { FailoverClient } from "../client/failover.js";
-import type { PaymentPayload } from "../facilitator/types.js";
+import type { PaymentPayload, PaymentRequirements } from "../facilitator/types.js";
 
 const FACILITATORS = [
   process.env.FACILITATOR_URL ?? "http://localhost:8402",
   "https://facilitator.example.com",
 ];
+
+const RESOURCE_URL = process.env.RESOURCE_URL ?? "http://localhost:3000/api/complete";
 
 /**
  * Create a mock payment payload
@@ -23,22 +29,21 @@ const FACILITATORS = [
  */
 function createPaymentPayload(
   from: string,
-  to: string,
-  amount: string,
+  requirements: PaymentRequirements,
   nonce: string,
 ): PaymentPayload {
   const now = Math.floor(Date.now() / 1000);
 
   return {
     x402Version: 1,
-    scheme: "exact",
-    network: "base",
+    scheme: requirements.scheme,
+    network: requirements.network,
     payload: {
       signature: "0x" + "a".repeat(130), // Mock signature
       authorization: {
         from,
-        to,
-        value: amount,
+        to: requirements.payTo,
+        value: requirements.maxAmountRequired,
         validAfter: String(now - 60),
         validBefore: String(now + 300), // 5 min window
         nonce: "0x" + nonce.padStart(64, "0"),
@@ -67,51 +72,48 @@ async function main() {
     console.log(`[RECOVERY] ${facilitator} is back online`);
   });
 
-  // Create a payment
-  const payment = createPaymentPayload(
-    "0xPAYER_ADDRESS",
-    "0xRECIPIENT_ADDRESS",
-    "1000000", // 1 USDC
-    "abc123",
-  );
-
-  console.log("Attempting payment...");
+  const request = {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: "Hello, world!" }),
+  };
 
   try {
-    // First, verify the payment
-    const verifyResult = await client.verify(payment);
-    console.log("Verify result:", verifyResult);
-
-    if (verifyResult.valid) {
-      // Settle the payment
-      const settleResult = await client.settle(payment);
-      console.log("Settle result:", settleResult);
-
-      if (settleResult.success) {
-        console.log(`\nPayment settled! TX: ${settleResult.txHash}`);
-
-        // Now access the paid resource
-        const paymentHeader = Buffer.from(JSON.stringify(payment)).toString("base64");
-
-        const response = await fetch("http://localhost:3000/api/complete", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-PAYMENT": paymentHeader,
-          },
-          body: JSON.stringify({ prompt: "Hello, world!" }),
-        });
-
-        const data = await response.json();
-        console.log("\nResource response:", data);
-      }
+    // 1. Ask for the resource and learn its price
+    const offer = await fetch(RESOURCE_URL, request);
+    if (offer.status !== 402) {
+      console.log(`No payment asked for (HTTP ${offer.status}):`, await offer.json());
+      return;
     }
+    const { paymentRequired } = (await offer.json()) as { paymentRequired: PaymentRequirements };
+    console.log("Payment required:", paymentRequired);
+
+    // 2. Pay exactly what the server asked for
+    const payment = createPaymentPayload("0xPAYER_ADDRESS", paymentRequired, "abc123");
+
+    // Optional: check the payment before sending it. This settles nothing.
+    const verifyResult = await client.verify(payment, paymentRequired);
+    console.log("Verify result:", verifyResult);
+    if (!verifyResult.valid) return;
+
+    // 3. Send the payment with the request; the resource server settles it
+    const paymentHeader = Buffer.from(JSON.stringify(payment)).toString("base64");
+    const response = await fetch(RESOURCE_URL, {
+      ...request,
+      headers: { ...request.headers, "X-PAYMENT": paymentHeader },
+    });
+
+    // 4. A 202 means the transfer is on its way: send the same X-PAYMENT
+    // again later rather than paying a second time
+    console.log(`\nResource response (HTTP ${response.status}):`, await response.json());
+    const receipt = response.headers.get("X-PAYMENT-RESPONSE");
+    if (receipt) console.log("Receipt:", receipt);
   } catch (error) {
     console.error("Payment failed:", error);
+  } finally {
+    // Cleanup
+    client.destroy();
   }
-
-  // Cleanup
-  client.destroy();
 }
 
 main().catch(console.error);

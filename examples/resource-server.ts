@@ -6,7 +6,9 @@
  * When payment is provided, it verifies and settles via the facilitator.
  */
 
+import { pathToFileURL } from "node:url";
 import { Hono } from "hono";
+import { serve } from "@hono/node-server";
 import type { PaymentPayload, PaymentRequirements } from "../facilitator/types.js";
 
 const FACILITATOR_URL = process.env.FACILITATOR_URL ?? "http://localhost:8402";
@@ -24,6 +26,14 @@ const REQUIREMENTS: PaymentRequirements = {
   payTo: process.env.PAY_TO ?? "0xYOUR_RECIPIENT_ADDRESS",
   asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", // USDC on Base
 };
+
+/**
+ * Transfers this server has already served. The facilitator answers a repeat
+ * of a payment with the first success again, marked repeat: true, so without
+ * this a replayed X-PAYMENT header would be served again for the same money.
+ * Keep it in a shared store when more than one instance runs.
+ */
+const served = new Set<string>();
 
 const app = new Hono();
 
@@ -48,12 +58,14 @@ app.post("/api/complete", async (c) => {
     );
   }
 
-  // Decode and verify the payment
+  let paymentPayload: PaymentPayload;
   try {
-    const paymentPayload: PaymentPayload = JSON.parse(
-      Buffer.from(paymentHeader, "base64").toString("utf-8"),
-    );
+    paymentPayload = JSON.parse(Buffer.from(paymentHeader, "base64").toString("utf-8"));
+  } catch {
+    return c.json({ error: "invalid_payment_header" }, 400);
+  }
 
+  try {
     // Verify with facilitator
     const verifyResponse = await fetch(`${FACILITATOR_URL}/verify`, {
       method: "POST",
@@ -64,13 +76,12 @@ app.post("/api/complete", async (c) => {
     const verifyResult = (await verifyResponse.json()) as { valid: boolean; reason?: string };
 
     if (!verifyResult.valid) {
-      return c.json(
-        {
-          error: "payment_invalid",
-          reason: verifyResult.reason,
-        },
-        402,
-      );
+      // A 5xx means the facilitator could not check the payment, for example
+      // because it lost its RPC. That says nothing about the payment.
+      if (verifyResponse.status >= 500) {
+        return c.json({ error: "facilitator_unavailable", reason: verifyResult.reason }, 503);
+      }
+      return c.json({ error: "payment_invalid", reason: verifyResult.reason }, 402);
     }
 
     // Settle the payment
@@ -83,12 +94,39 @@ app.post("/api/complete", async (c) => {
     const settleResult = (await settleResponse.json()) as {
       success: boolean;
       txHash?: string;
-      proof?: object;
+      error?: string;
+      outcome?: string;
+      repeat?: boolean;
     };
 
-    if (!settleResult.success) {
-      return c.json({ error: "settlement_failed" }, 500);
+    // Broadcast but not confirmed yet. The payer must not pay again: the same
+    // X-PAYMENT sent later is answered with the transfer once it lands.
+    if (settleResponse.status === 202) {
+      return c.json(
+        { error: "payment_pending", txHash: settleResult.txHash, outcome: settleResult.outcome },
+        202,
+      );
     }
+
+    if (!settleResult.success) {
+      if (settleResponse.status === 402) {
+        return c.json({ error: "payment_invalid", reason: settleResult.error }, 402);
+      }
+      if (settleResponse.status === 503) {
+        return c.json({ error: "facilitator_unavailable", reason: settleResult.error }, 503);
+      }
+      return c.json(
+        { error: "settlement_failed", reason: settleResult.error, outcome: settleResult.outcome },
+        502,
+      );
+    }
+
+    // Grant access once per payment
+    const paymentId = `${paymentPayload.network}:${settleResult.txHash}`;
+    if (served.has(paymentId)) {
+      return c.json({ error: "payment_already_used", txHash: settleResult.txHash }, 402);
+    }
+    served.add(paymentId);
 
     // Return the resource with payment proof header
     const paymentResponseHeader = settleResponse.headers.get("X-PAYMENT-RESPONSE");
@@ -111,7 +149,15 @@ app.post("/api/complete", async (c) => {
 // Health check
 app.get("/health", (c) => c.json({ status: "ok" }));
 
-console.log(`Resource server starting on port ${PORT}`);
-console.log(`  Facilitator: ${FACILITATOR_URL}`);
-
 export default app;
+
+// Exporting the app alone never opened a port, so running this file printed
+// its banner and exited.
+const isMainModule =
+  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMainModule) {
+  serve({ fetch: app.fetch, port: PORT }, (info) => {
+    console.log(`Resource server listening on http://localhost:${info.port}`);
+    console.log(`  Facilitator: ${FACILITATOR_URL}`);
+  });
+}

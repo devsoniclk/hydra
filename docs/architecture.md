@@ -71,7 +71,9 @@ first answer, refreshed if a pending transfer has since landed, instead of a
 second broadcast.
 
 `BatchSettler` (`facilitator/batch.ts`) queues payments and runs the same
-verify, settle and nonce steps for each one.
+verify, settle and nonce steps for each one. It refuses a payment whose payer
+and nonce are already queued or still settling, and sends the results of every
+flush it starts itself, by timer or because the batch filled up, to `onFlush`.
 
 ## Replay protection (`facilitator/replay-guard.ts`)
 

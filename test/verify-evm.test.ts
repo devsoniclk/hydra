@@ -132,6 +132,65 @@ describe("VerifyModule EVM signature checks", () => {
     expect(result.reason).toMatch(/^insufficient_balance/);
   });
 
+  it("marks a check the RPC could not answer as retryable", async () => {
+    guard = new ReplayGuard();
+    const client = {
+      verifyTypedData: (args: Parameters<typeof verifyTypedData>[0]) => verifyTypedData(args),
+      readContract: async () => {
+        throw new Error("HTTP request failed. Status: 503");
+      },
+    } as unknown as PublicClient;
+    const verifier = new VerifyModule({ client, replayGuard: guard });
+
+    const result = await verifier.verifyPayment(await signedPayment());
+    expect(result.valid).toBe(false);
+    expect(result.retryable).toBe(true);
+    expect(result.reason).toMatch(/^evm_verification_error/);
+  });
+
+  it("rejects amounts and times too large for a uint256 instead of calling it an outage", async () => {
+    const tooBig = (2n ** 256n).toString();
+    for (const field of ["value", "validBefore"] as const) {
+      const payment = await signedPayment();
+      payment.payload.authorization[field] = tooBig;
+
+      const result = await verifier().verifyPayment(payment);
+      expect(result.valid).toBe(false);
+      expect(result.retryable).toBeUndefined();
+    }
+  });
+
+  it("does not mark a bad signature as retryable", async () => {
+    const result = await verifier().verifyPayment(await signedPayment(stranger));
+    expect(result.retryable).toBeUndefined();
+  });
+
+  it("reads validAfter in seconds, as the contract does", async () => {
+    // A millisecond timestamp for a minute ago is, to the contract, a time
+    // tens of thousands of years from now: the transfer would always revert.
+    const payment = await signedPayment(payer, { validAfter: String(Date.now() - 60_000) });
+
+    const result = await verifier().verifyPayment(payment);
+    expect(result).toEqual({ valid: false, reason: "authorization_not_yet_valid" });
+  });
+
+  it("accepts a validBefore the contract reads as far in the future", async () => {
+    const payment = await signedPayment(payer, { validBefore: String(Date.now() + 60_000) });
+
+    const result = await verifier().verifyPayment(payment);
+    expect(result).toEqual({ valid: true });
+  });
+
+  it("rejects a payer, payee or nonce that is not text", async () => {
+    for (const field of ["from", "to", "nonce"] as const) {
+      const payment = await signedPayment();
+      (payment.payload.authorization as Record<string, unknown>)[field] = 12345;
+
+      const result = await verifier().verifyPayment(payment);
+      expect(result).toEqual({ valid: false, reason: "invalid_authorization" });
+    }
+  });
+
   it("rejects a nonce that is not 32 bytes", async () => {
     const payment = await signedPayment();
     payment.payload.authorization.nonce = "0x01";

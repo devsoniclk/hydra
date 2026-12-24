@@ -15,6 +15,8 @@ import type {
   VerifyResult,
 } from "./types.js";
 import type { ReceiptGenerator } from "./receipts.js";
+import { recordAuthorizationUsed, type NonceRecorder } from "./replay-guard.js";
+import { checkRequirements } from "./verify.js";
 
 /** The part of VerifyModule this endpoint needs */
 export interface VerifyLike {
@@ -22,6 +24,15 @@ export interface VerifyLike {
     payload: PaymentPayload,
     requirements?: PaymentRequirements,
   ): Promise<VerifyResult>;
+  /**
+   * Compare a payload with the resource server's requirements, without the
+   * chain. Used for repeats, which are answered without verifying again.
+   * Defaults to checkRequirements with mainnet USDC.
+   */
+  checkRequirements?(
+    payload: PaymentPayload,
+    requirements: PaymentRequirements,
+  ): string | undefined;
 }
 
 /** The part of SettleModule this endpoint needs */
@@ -42,14 +53,14 @@ export interface SettleEndpointOptions {
    * Verification does not mark it, so a retry after a pre-broadcast failure is
    * still possible.
    */
-  replayGuard?: { markNonceUsed(nonce: string): void };
+  replayGuard?: NonceRecorder;
   /** How long a broadcast result is remembered per authorization. Default 1 hour. */
   recordTtlMs?: number;
   /** Clock, for tests */
   now?: () => number;
 }
 
-export type SettleStatus = 200 | 202 | 400 | 402 | 500;
+export type SettleStatus = 200 | 202 | 400 | 402 | 500 | 503;
 
 export interface SettleResponse {
   status: SettleStatus;
@@ -73,7 +84,7 @@ export class SettleEndpoint {
   private readonly verifyModule: VerifyLike;
   private readonly settleModule: SettleLike;
   private readonly receiptGenerator: Pick<ReceiptGenerator, "generateHeader">;
-  private readonly replayGuard?: { markNonceUsed(nonce: string): void };
+  private readonly replayGuard?: NonceRecorder;
   private readonly recordTtlMs: number;
   private readonly now: () => number;
   private readonly records = new Map<string, SettleRecord>();
@@ -110,7 +121,10 @@ export class SettleEndpoint {
     const key = authorizationKey(paymentPayload);
     const running = key ? this.inFlight.get(key) : undefined;
     if (running && sameAuthorization(running.payload, paymentPayload)) {
-      return running.promise;
+      return (
+        this.refuseUnmet(paymentPayload, request?.paymentRequirements) ??
+        running.promise.then(markRepeat)
+      );
     }
 
     const promise = this.process(paymentPayload, key, request?.paymentRequirements);
@@ -135,11 +149,29 @@ export class SettleEndpoint {
       // reusing the nonce falls through to verification, which rejects it,
       // rather than being handed the first payment's result and proof.
       if (known && sameAuthorization(known.payload, paymentPayload)) {
-        return this.respond(await this.refresh(known), key, known.payload);
+        const refused = this.refuseUnmet(paymentPayload, requirements);
+        if (refused) return refused;
+        return markRepeat(this.respond(await this.refresh(known), key, known.payload));
       }
 
       // Verify first, as before
       const verifyResult = await this.verifyModule.verifyPayment(paymentPayload, requirements);
+      if (!verifyResult.valid && verifyResult.retryable) {
+        // The facilitator could not reach the chain to check the payment.
+        // That is this facilitator's outage, so it must not read as a
+        // rejected payment, which the failover client returns to the caller
+        // as final instead of trying the next facilitator.
+        return {
+          status: 503,
+          body: {
+            success: false,
+            error: `verification_unavailable: ${verifyResult.reason}`,
+            outcome: "not_broadcast",
+            mayHaveBroadcast: false,
+            retryable: true,
+          },
+        };
+      }
       if (!verifyResult.valid) {
         return {
           status: 402,
@@ -156,7 +188,7 @@ export class SettleEndpoint {
       // failure that proves nothing was sent leaves it free, which is what
       // makes retryable: true true.
       if (result.outcome !== "not_broadcast") {
-        this.replayGuard?.markNonceUsed(paymentPayload.payload.authorization.nonce);
+        recordAuthorizationUsed(this.replayGuard, paymentPayload);
       }
 
       return this.respond(result, key, paymentPayload);
@@ -167,6 +199,31 @@ export class SettleEndpoint {
         body: { success: false, error: `server_error: ${message}` },
       };
     }
+  }
+
+  /**
+   * Refuse a repeat whose requirements the payment does not meet
+   *
+   * A repeat is answered from the first attempt without verifying again, so
+   * without this a payment already settled for one resource server came back
+   * as settled for any other server that was handed the same payload, even
+   * one with a different payTo or a higher price.
+   */
+  private refuseUnmet(
+    payload: PaymentPayload,
+    requirements: PaymentRequirements | undefined,
+  ): SettleResponse | undefined {
+    if (!requirements) return undefined;
+
+    const mismatch = this.verifyModule.checkRequirements
+      ? this.verifyModule.checkRequirements(payload, requirements)
+      : checkRequirements(payload, requirements);
+    if (!mismatch) return undefined;
+
+    return {
+      status: 402,
+      body: { success: false, error: `verification_failed: ${mismatch}` },
+    };
   }
 
   /**
@@ -229,7 +286,14 @@ export class SettleEndpoint {
     key: string | undefined,
     payload: PaymentPayload,
   ): SettleResponse {
-    if (key && result.txHash) {
+    // Remembered whenever the nonce was spent, not only when there is a hash.
+    // An unknown outcome has none, and its retry used to be verified again,
+    // where the spent nonce answered 402 nonce_already_used: a rejection of a
+    // payment that may already have moved the payer's money.
+    if (key && (result.txHash || result.outcome !== "not_broadcast")) {
+      this.prune();
+      // Re-inserted rather than updated, so the map stays in expiry order
+      this.records.delete(key);
       this.records.set(key, {
         result,
         payload,
@@ -240,7 +304,7 @@ export class SettleEndpoint {
     const body = toWireResult(result);
 
     if (result.success) {
-      const header = this.receiptGenerator.generateHeader(result) ?? undefined;
+      const header = this.receiptGenerator.generateHeader(result, payload.scheme) ?? undefined;
       return { status: 200, body, header };
     }
 
@@ -263,6 +327,23 @@ export class SettleEndpoint {
     return { status: 500, body };
   }
 
+  /**
+   * Drop records that have expired
+   *
+   * A record used to be removed only when the same authorization was looked
+   * up again after it expired, which almost never happens, so every payment
+   * the process settled stayed in memory for its whole life. Every record gets
+   * the same TTL and is inserted at the end, so the oldest are at the front
+   * and the sweep stops at the first live one.
+   */
+  private prune(): void {
+    const now = this.now();
+    for (const [key, record] of this.records) {
+      if (record.expiresAt > now) break;
+      this.records.delete(key);
+    }
+  }
+
   private lookup(key: string): SettleRecord | undefined {
     const record = this.records.get(key);
     if (!record) return undefined;
@@ -281,7 +362,12 @@ export class SettleEndpoint {
  */
 function authorizationKey(payload: PaymentPayload): string | undefined {
   const auth = payload.payload?.authorization;
-  if (!auth?.nonce || !auth.from) return undefined;
+  // Anything but text cannot be a payment that was settled, and calling
+  // toLowerCase on it threw before the request reached verification, so a
+  // malformed payload came back as a 500 that clients read as "may have
+  // broadcast". Verification rejects it with a 402 instead.
+  if (typeof auth?.nonce !== "string" || typeof auth.from !== "string") return undefined;
+  if (!auth.nonce || !auth.from) return undefined;
   return `${payload.network}:${auth.from.toLowerCase()}:${auth.nonce.toLowerCase()}`;
 }
 
@@ -293,8 +379,8 @@ function sameAuthorization(a: PaymentPayload, b: PaymentPayload): boolean {
   const right = b.payload?.authorization;
   if (!left || !right) return false;
 
-  const same = (x: string | undefined, y: string | undefined) =>
-    (x ?? "").toLowerCase() === (y ?? "").toLowerCase();
+  const same = (x: unknown, y: unknown) =>
+    String(x ?? "").toLowerCase() === String(y ?? "").toLowerCase();
 
   return (
     same(left.from, right.from) &&
@@ -327,4 +413,15 @@ function toWireResult(result: SettleResult): Record<string, unknown> {
   }
   if (result.retryable !== undefined) body.retryable = result.retryable;
   return body;
+}
+
+/**
+ * Mark an answer given to a repeat of a payment this endpoint already took
+ *
+ * The answer is the first attempt's, success included, so without the mark a
+ * resource server could not tell a replayed X-PAYMENT header from a new
+ * payment and would serve the request again for the same money.
+ */
+function markRepeat(response: SettleResponse): SettleResponse {
+  return { ...response, body: { ...response.body, repeat: true } };
 }

@@ -67,6 +67,11 @@ const TRANSFER_WITH_AUTHORIZATION_TYPES = {
 /** A uint256 written as a plain decimal string */
 const DECIMAL_UINT = /^\d{1,78}$/;
 
+/** True when the text is a decimal that fits in a uint256 */
+function isUint256(text: string): boolean {
+  return DECIMAL_UINT.test(text) && BigInt(text) < 2n ** 256n;
+}
+
 /** A bytes32 written as 0x-prefixed hex */
 const BYTES32 = /^0x[0-9a-fA-F]{64}$/;
 
@@ -161,6 +166,17 @@ export class VerifyModule {
   }
 
   /**
+   * Compare a payload with the resource server's requirements, using the mint
+   * this module accepts on Solana
+   */
+  checkRequirements(
+    payload: PaymentPayload,
+    requirements: PaymentRequirements,
+  ): string | undefined {
+    return checkRequirements(payload, requirements, this.solanaMint);
+  }
+
+  /**
    * Verify a payment payload
    *
    * Pass the resource server's requirements to check that the payment goes to
@@ -203,6 +219,13 @@ export class VerifyModule {
         return { valid: false, reason: "incomplete_authorization" };
       }
 
+      // Addresses and nonces are text on every network. A number or an object
+      // here used to surface as "verification_error: value.toLowerCase is not
+      // a function" from deep inside the replay check.
+      if (typeof from !== "string" || typeof to !== "string" || typeof nonce !== "string") {
+        return { valid: false, reason: "invalid_authorization" };
+      }
+
       // 4b. Check the payment against what the resource server asked for
       if (requirements) {
         const mismatch = checkRequirements(payload, requirements, this.solanaMint);
@@ -228,7 +251,7 @@ export class VerifyModule {
       }
 
       // 7. Check nonce replay
-      if (this.replayGuard.isNonceUsed(nonce)) {
+      if (this.replayGuard.isAuthorizationUsed(payload)) {
         return { valid: false, reason: "nonce_already_used" };
       }
 
@@ -261,16 +284,32 @@ export class VerifyModule {
       if (!isAddress(from, { strict: false }) || !isAddress(to, { strict: false })) {
         return { valid: false, reason: "invalid_address" };
       }
-      if (!DECIMAL_UINT.test(value) || BigInt(value) === 0n) {
+      if (!isUint256(value) || BigInt(value) === 0n) {
         return { valid: false, reason: "invalid_value" };
       }
       const after = validAfter || "0";
-      if (!DECIMAL_UINT.test(after) || !DECIMAL_UINT.test(validBefore)) {
+      // 78 digits can exceed a uint256, which made the typed-data encoding
+      // throw below, where a throw is taken for an RPC outage.
+      if (!isUint256(after) || !isUint256(validBefore)) {
         return { valid: false, reason: "invalid_validity_window" };
       }
       if (!BYTES32.test(nonce)) {
         return { valid: false, reason: "invalid_nonce" };
       }
+
+      // The contract reads both bounds as unix seconds and accepts only
+      // validAfter < block time < validBefore. The shared check above guesses
+      // that a large number is milliseconds, so validAfter "1700000000000"
+      // passed it while the contract read it as a time thousands of years
+      // away, and the payment verified but could never settle.
+      const nowSeconds = BigInt(Math.floor(Date.now() / 1000));
+      if (BigInt(after) > nowSeconds) {
+        return { valid: false, reason: "authorization_not_yet_valid" };
+      }
+      if (BigInt(validBefore) <= nowSeconds) {
+        return { valid: false, reason: "authorization_expired" };
+      }
+
       if (!/^0x[0-9a-fA-F]+$/.test(signature)) {
         return { valid: false, reason: "invalid_signature_format" };
       }
@@ -343,7 +382,9 @@ export class VerifyModule {
       return { valid: true };
     } catch (error) {
       const message = error instanceof Error ? error.message : "unknown_error";
-      return { valid: false, reason: `evm_verification_error: ${message}` };
+      // The inputs were checked above and a bad signature returns false, so
+      // what throws here is the RPC: an outage, not a bad payment.
+      return { valid: false, reason: `evm_verification_error: ${message}`, retryable: true };
     }
   }
 
@@ -368,7 +409,9 @@ export class VerifyModule {
         return { valid: false, reason: error.message };
       }
       const message = error instanceof Error ? error.message : "unknown_error";
-      return { valid: false, reason: `solana_verification_error: ${message}` };
+      // Every check of the payment itself throws SolanaPaymentError, so this
+      // is the RPC failing, not the payment.
+      return { valid: false, reason: `solana_verification_error: ${message}`, retryable: true };
     }
   }
 

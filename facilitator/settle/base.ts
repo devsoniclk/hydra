@@ -65,10 +65,33 @@ const PROVEN_PRE_BROADCAST_NAME =
 const PROVEN_PRE_BROADCAST_MESSAGE =
   /insufficient funds|exceeds the balance|gas required exceeds|cannot estimate gas|intrinsic gas too low|exceeds block gas limit|invalid sender|invalid argument|no chain was provided|does not match the target chain/i;
 
+/**
+ * True when gas estimation failed somewhere under the error
+ *
+ * writeContract wraps every failure in ContractFunctionExecutionError, so a
+ * revert during estimation (an expired authorization, a nonce another
+ * facilitator already used, a bad signature) never shows its own name at the
+ * top. Estimation runs before the transaction is signed, so an
+ * EstimateGasExecutionError anywhere in the cause chain proves nothing was
+ * sent. Other names in the chain do not: the node's answer to a broadcast
+ * that was already accepted can surface as InvalidInputRpcError too.
+ */
+function failedInGasEstimation(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    if ((current as { name?: unknown }).name === "EstimateGasExecutionError") return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 /** True when the error proves nothing was sent */
 function isProvenPreBroadcast(error: unknown, message: string): boolean {
   const name = (error as { name?: unknown } | null)?.name;
   if (typeof name === "string" && PROVEN_PRE_BROADCAST_NAME.test(name)) return true;
+  if (failedInGasEstimation(error)) return true;
   return PROVEN_PRE_BROADCAST_MESSAGE.test(message);
 }
 

@@ -4,20 +4,28 @@
  * Generates structured proofs suitable for the X-PAYMENT-RESPONSE header.
  */
 
-import type { SettleResult, AcceptanceProof, XPaymentResponse } from "./types.js";
+import type { PaymentPayload, SettleResult, AcceptanceProof, XPaymentResponse } from "./types.js";
+
+type Scheme = PaymentPayload["scheme"];
 
 export class ReceiptGenerator {
   /**
    * Generate an acceptance proof from a settle result
+   *
+   * Pass the scheme of the payment that settled. It used to be "exact" on
+   * every receipt, including those for upto payments.
    */
-  generateAcceptanceProof(settleResult: SettleResult): XPaymentResponse | null {
+  generateAcceptanceProof(
+    settleResult: SettleResult,
+    scheme: Scheme = "exact",
+  ): XPaymentResponse | null {
     if (!settleResult.success || !settleResult.proof) {
       return null;
     }
 
     return {
       x402Version: 1,
-      scheme: "exact",
+      scheme,
       network: settleResult.proof.network,
       transaction: settleResult.proof.transaction,
       proof: settleResult.proof,
@@ -42,8 +50,8 @@ export class ReceiptGenerator {
   /**
    * Generate and encode in one step
    */
-  generateHeader(settleResult: SettleResult): string | null {
-    const response = this.generateAcceptanceProof(settleResult);
+  generateHeader(settleResult: SettleResult, scheme: Scheme = "exact"): string | null {
+    const response = this.generateAcceptanceProof(settleResult, scheme);
     if (!response) return null;
     return this.encodeHeader(response);
   }

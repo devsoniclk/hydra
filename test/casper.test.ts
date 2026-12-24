@@ -422,7 +422,7 @@ describe("Casper through VerifyModule, SettleModule and SettleEndpoint", () => {
     const { replayGuard, verifyModule, endpoint } = stack(impl);
 
     expect(await verifyModule.verifyPayment(payment(), requirements())).toEqual({ valid: true });
-    expect(replayGuard.isNonceUsed(basePayment.payload.authorization.nonce)).toBe(false);
+    expect(replayGuard.isAuthorizationUsed(payment())).toBe(false);
 
     const response = await endpoint.handle({ paymentPayload: payment(), paymentRequirements: requirements() });
     expect(response.status).toBe(200);
@@ -431,7 +431,7 @@ describe("Casper through VerifyModule, SettleModule and SettleEndpoint", () => {
     expect(calls[2].body.paymentRequirements.payTo).toBe(requirements().payTo);
 
     // Settlement, not verification, spends the nonce.
-    expect(replayGuard.isNonceUsed(basePayment.payload.authorization.nonce)).toBe(true);
+    expect(replayGuard.isAuthorizationUsed(payment())).toBe(true);
   });
 
   it("/settle refuses a Casper payment without requirements", async () => {
