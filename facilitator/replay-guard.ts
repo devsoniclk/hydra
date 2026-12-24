@@ -14,17 +14,19 @@
  */
 
 import type { PaymentPayload } from "./types.js";
+import { toCaip2Network } from "./settle/casper.js";
 
 /**
  * The key a payment's nonce is tracked under: network, payer and nonce.
  * EVM addresses and hex nonces are compared without case; Solana's base58
- * values are case sensitive and kept as they are.
+ * values are case sensitive and kept as they are. Casper's short names are
+ * the same chains as their CAIP-2 ids, so both give the same key.
  */
 export function replayKey(payload: PaymentPayload): string {
   const auth = payload.payload.authorization;
   const evm = payload.network !== "solana";
   const norm = (value: string) => (evm ? value.toLowerCase() : value);
-  return `${payload.network}:${norm(auth.from)}:${norm(auth.nonce)}`;
+  return `${toCaip2Network(payload.network)}:${norm(auth.from)}:${norm(auth.nonce)}`;
 }
 
 /**

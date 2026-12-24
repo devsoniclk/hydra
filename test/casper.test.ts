@@ -1,3 +1,4 @@
+import { createServer, type Server } from "node:http";
 import { describe, it, expect, afterEach } from "vitest";
 import {
   CasperFacilitator,
@@ -17,6 +18,7 @@ import { VerifyModule } from "../facilitator/verify.js";
 import { ReplayGuard } from "../facilitator/replay-guard.js";
 import { SettleEndpoint } from "../facilitator/settle-endpoint.js";
 import { ReceiptGenerator } from "../facilitator/receipts.js";
+import { FailoverClient } from "../client/failover.js";
 import type { PaymentPayload, PaymentRequirements } from "../facilitator/types.js";
 
 import validCasperPayment from "./fixtures/valid-casper-payment.json";
@@ -68,6 +70,12 @@ function stubFetch(...replies: Array<{ status?: number; body?: unknown } | Error
   }) as unknown as typeof fetch;
   return { impl, calls };
 }
+
+/** A fetch that never answers and only ends when it is aborted */
+const hang = ((_url: string, init: RequestInit) =>
+  new Promise((_resolve, reject) => {
+    init.signal?.addEventListener("abort", () => reject(new Error("This operation was aborted")));
+  })) as unknown as typeof fetch;
 
 function facilitator(fetchImpl: typeof fetch, extra: { apiKey?: string; assetContractHash?: string } = {}) {
   return new CasperFacilitator({ facilitatorUrl: URL_, fetchImpl, ...extra });
@@ -172,7 +180,13 @@ describe("Casper configuration", () => {
   it("SettleModule does not forward Casper payments when Casper is off", async () => {
     delete process.env.CASPER_FACILITATOR_URL;
     const result = await new SettleModule().settle(payment(), requirements());
-    expect(result).toMatchObject({ success: false, error: "casper_settler_not_configured" });
+    expect(result).toEqual({
+      success: false,
+      error: "casper_settler_not_configured",
+      outcome: "not_broadcast",
+      mayHaveBroadcast: false,
+      retryable: true,
+    });
   });
 
   it("VerifyModule refuses Casper payments when Casper is off", async () => {
@@ -278,17 +292,30 @@ describe("CasperFacilitator.verify", () => {
     ["a refusal", { status: 200, body: { isValid: false, invalidReason: "invalid_exact_casper_facilitator_invalid_signature" } }, "invalid_exact_casper_facilitator_invalid_signature"],
     ["a reply without isValid", { status: 200, body: {} }, "http_200"],
     ["a truthy non-boolean isValid", { status: 200, body: { isValid: "true" } }, "http_200"],
-    ["an HTTP error", { status: 401, body: "authorization is not provided" }, "http_401"],
-  ])("treats %s as invalid", async (_name, reply, reason) => {
+  ])("rejects the payment for good on %s", async (_name, reply, reason) => {
     const { impl } = stubFetch(reply);
     const result = await facilitator(impl).verify(payment(), requirements());
     expect(result).toEqual({ valid: false, reason: `casper_verification_failed: ${reason}` });
   });
 
-  it("treats a network failure as invalid", async () => {
-    const { impl } = stubFetch(new Error("connect ECONNREFUSED"));
+  it.each([
+    ["refuses Hydra's access token", { status: 401, body: "authorization is not provided" }, "casper_verification_error: http_401"],
+    ["answers with a server error", { status: 502, body: "bad gateway" }, "casper_verification_error: http_502"],
+    ["cannot be reached", new Error("connect ECONNREFUSED"), "casper_verification_error: connect ECONNREFUSED"],
+  ])("is retryable when the facilitator %s", async (_name, reply, reason) => {
+    const { impl } = stubFetch(reply);
     const result = await facilitator(impl).verify(payment(), requirements());
-    expect(result).toEqual({ valid: false, reason: "casper_verification_error: connect ECONNREFUSED" });
+    expect(result).toEqual({ valid: false, reason, retryable: true });
+  });
+
+  it("is retryable when the facilitator never answers", async () => {
+    const client = new CasperFacilitator({ facilitatorUrl: URL_, fetchImpl: hang, timeoutMs: 20 });
+    const result = await client.verify(payment(), requirements());
+    expect(result).toEqual({
+      valid: false,
+      reason: "casper_verification_error: This operation was aborted",
+      retryable: true,
+    });
   });
 });
 
@@ -392,10 +419,6 @@ describe("CasperFacilitator.settle", () => {
   });
 
   it("times out a facilitator that never answers", async () => {
-    const hang = ((_url: string, init: RequestInit) =>
-      new Promise((_resolve, reject) => {
-        init.signal?.addEventListener("abort", () => reject(new Error("This operation was aborted")));
-      })) as unknown as typeof fetch;
     const client = new CasperFacilitator({ facilitatorUrl: URL_, fetchImpl: hang, timeoutMs: 20 });
     const result = await client.settle(payment(), requirements());
     expect(result).toMatchObject({ outcome: "unknown", error: "casper_settlement_unknown: This operation was aborted" });
@@ -432,6 +455,105 @@ describe("Casper through VerifyModule, SettleModule and SettleEndpoint", () => {
 
     // Settlement, not verification, spends the nonce.
     expect(replayGuard.isAuthorizationUsed(payment())).toBe(true);
+  });
+
+  it("/settle answers 503, not 402, when the Casper facilitator is down", async () => {
+    const { impl, calls } = stubFetch({ status: 502, body: "bad gateway" });
+    const { replayGuard, endpoint } = stack(impl);
+    const response = await endpoint.handle({ paymentPayload: payment(), paymentRequirements: requirements() });
+
+    expect(response.status).toBe(503);
+    expect(response.body).toEqual({
+      success: false,
+      error: "verification_unavailable: casper_verification_error: http_502",
+      outcome: "not_broadcast",
+      mayHaveBroadcast: false,
+      retryable: true,
+    });
+    expect(calls.map((c) => c.url)).toEqual([`${URL_}/verify`]);
+    expect(replayGuard.isAuthorizationUsed(payment())).toBe(false);
+  });
+
+  it("/settle still answers 402 when the Casper facilitator rejects the payment", async () => {
+    const { impl } = stubFetch({ status: 200, body: { isValid: false, invalidReason: "bad_signature" } });
+    const { endpoint } = stack(impl);
+    const response = await endpoint.handle({ paymentPayload: payment(), paymentRequirements: requirements() });
+    expect(response.status).toBe(402);
+    expect(response.body.error).toBe("verification_failed: casper_verification_failed: bad_signature");
+  });
+
+  it("/settle leaves the nonce free when there is no Casper settler", async () => {
+    const { impl } = stubFetch({ status: 200, body: { isValid: true } });
+    const { replayGuard, verifyModule } = stack(impl);
+    const endpoint = new SettleEndpoint({
+      verifyModule,
+      settleModule: new SettleModule({ casper: { facilitatorUrl: "" } }),
+      receiptGenerator: new ReceiptGenerator(),
+      replayGuard,
+    });
+    const response = await endpoint.handle({ paymentPayload: payment(), paymentRequirements: requirements() });
+
+    expect(response.status).toBe(500);
+    expect(response.body).toMatchObject({
+      error: "casper_settler_not_configured",
+      outcome: "not_broadcast",
+      retryable: true,
+    });
+    expect(replayGuard.isAuthorizationUsed(payment())).toBe(false);
+  });
+
+  it.each([
+    ["casper", CASPER_MAINNET],
+    ["casper-testnet", CASPER_TESTNET],
+  ])("the replay guard knows %s and %s as one network", async (alias, caip2) => {
+    const { impl, calls } = stubFetch({ status: 200, body: { isValid: true } });
+    const { replayGuard, verifyModule } = stack(impl);
+    replayGuard.markAuthorizationUsed(payment((p) => (p.network = alias)));
+
+    const result = await verifyModule.verifyPayment(
+      payment((p) => (p.network = caip2)),
+      requirements({ network: caip2 }),
+    );
+    expect(result).toEqual({ valid: false, reason: "nonce_already_used" });
+    expect(calls).toHaveLength(0);
+
+    // Mainnet and testnet stay apart.
+    const other = caip2 === CASPER_MAINNET ? CASPER_TESTNET : CASPER_MAINNET;
+    expect(replayGuard.isAuthorizationUsed(payment((p) => (p.network = other)))).toBe(false);
+  });
+
+  it("/settle answers a repeat under the other network name from the first result", async () => {
+    const { impl, calls } = stubFetch({ status: 200, body: { isValid: true } }, SETTLED);
+    const { endpoint } = stack(impl);
+    const send = (network: string) =>
+      endpoint.handle({
+        paymentPayload: payment((p) => (p.network = network)),
+        paymentRequirements: requirements({ network }),
+      });
+
+    const first = await send("casper");
+    const second = await send(CASPER_MAINNET);
+
+    expect(first.status).toBe(200);
+    expect(first.body.repeat).toBeUndefined();
+    expect(second.status).toBe(200);
+    expect(second.body).toMatchObject({ success: true, txHash: "de".repeat(32), repeat: true });
+    expect(calls.map((c) => c.url)).toEqual([`${URL_}/verify`, `${URL_}/settle`]);
+  });
+
+  it("/settle shares one attempt between concurrent requests under both names", async () => {
+    const { impl, calls } = stubFetch({ status: 200, body: { isValid: true } }, SETTLED);
+    const { endpoint } = stack(impl);
+    const responses = await Promise.all(
+      ["casper", CASPER_MAINNET].map((network) =>
+        endpoint.handle({
+          paymentPayload: payment((p) => (p.network = network)),
+          paymentRequirements: requirements({ network }),
+        }),
+      ),
+    );
+    expect(responses.map((r) => r.status)).toEqual([200, 200]);
+    expect(calls.map((c) => c.url)).toEqual([`${URL_}/verify`, `${URL_}/settle`]);
   });
 
   it("/settle refuses a Casper payment without requirements", async () => {
@@ -473,5 +595,71 @@ describe("Casper through VerifyModule, SettleModule and SettleEndpoint", () => {
 
     const unknown = await settleModule.settle(payment((p) => (p.network = "ethereum")), requirements());
     expect(unknown).toMatchObject({ success: false, error: "unsupported_network: ethereum" });
+  });
+});
+
+describe("FailoverClient when a Casper facilitator is down", () => {
+  const servers: Server[] = [];
+  let client: FailoverClient | undefined;
+
+  afterEach(async () => {
+    client?.destroy();
+    client = undefined;
+    while (servers.length > 0) {
+      const server = servers.pop()!;
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  /** A Hydra /settle over HTTP whose Casper facilitator is the given fetch */
+  async function hydra(fetchImpl: typeof fetch): Promise<string> {
+    const casper = { facilitatorUrl: URL_, fetchImpl, timeoutMs: 20 };
+    const replayGuard = new ReplayGuard();
+    const endpoint = new SettleEndpoint({
+      verifyModule: new VerifyModule({ replayGuard, casper }),
+      settleModule: new SettleModule({ casper }),
+      receiptGenerator: new ReceiptGenerator(),
+      replayGuard,
+    });
+    const server = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => (raw += chunk));
+      req.on("end", async () => {
+        const { status, body } = await endpoint.handle(JSON.parse(raw));
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(body));
+      });
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    return `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+  }
+
+  it.each([
+    ["an HTTP error", stubFetch({ status: 502, body: "bad gateway" }).impl],
+    [
+      "an HTTP error that names a reason",
+      stubFetch({ status: 500, body: { invalidReason: "verification_failed" } }).impl,
+    ],
+    ["a timeout", hang],
+    ["a refused connection", stubFetch(new Error("connect ECONNREFUSED")).impl],
+  ])("settles with the next facilitator after %s", async (_name, down) => {
+    const working = stubFetch({ status: 200, body: { isValid: true } }, SETTLED);
+    client = new FailoverClient({ facilitators: [await hydra(down), await hydra(working.impl)] });
+
+    const result = await client.settle(payment(), requirements());
+    expect(result).toMatchObject({ success: true, txHash: "de".repeat(32) });
+  });
+
+  it("stops at a payment the Casper facilitator rejected", async () => {
+    const rejecting = stubFetch({ status: 200, body: { isValid: false, invalidReason: "bad_signature" } });
+    const second = stubFetch({ status: 200, body: { isValid: true } }, SETTLED);
+    client = new FailoverClient({ facilitators: [await hydra(rejecting.impl), await hydra(second.impl)] });
+
+    const result = await client.settle(payment(), requirements());
+    expect(result.success).toBe(false);
+    expect(second.calls).toHaveLength(0);
   });
 });

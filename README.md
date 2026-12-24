@@ -158,6 +158,11 @@ Networks are the CAIP-2 ids `casper:casper` (mainnet) and `casper:casper-test`
 (testnet); the aliases `casper` and `casper-testnet` are accepted. The
 facilitator speaks x402 v2, so Hydra re-wraps the payment for it.
 
+When the Casper facilitator times out, cannot be reached or answers with an HTTP
+error during verification, that is an outage and not a verdict: `/verify` and
+`/settle` answer `503` with `retryable: true`. A `200` that is not
+`isValid: true` rejects the payment with `402`.
+
 A settle counts as settled only when the facilitator answers `success: true`
 with a deploy hash. Any other answer after the request went out, a timeout
 included, is `unknown` (or `pending` when there is a hash), because the deploy

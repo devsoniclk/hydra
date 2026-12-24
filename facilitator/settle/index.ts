@@ -99,7 +99,7 @@ export class SettleModule {
   async settle(payload: PaymentPayload, requirements?: PaymentRequirements): Promise<SettleResult> {
     if (isCasperNetwork(payload.network)) {
       if (!this.casperSettler) {
-        return { success: false, error: "casper_settler_not_configured" };
+        return notBroadcast("casper_settler_not_configured");
       }
       return this.casperSettler.settle(payload, requirements);
     }

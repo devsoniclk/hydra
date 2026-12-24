@@ -44,7 +44,8 @@ signature's algorithm tag against the payer's public key, addresses, whole
 motes), then asks the Casper x402 facilitator the operator configured, which
 verifies the signature against the resource server's requirements. Casper
 refuses payments without requirements, and is off entirely until
-`CASPER_FACILITATOR_URL` is set.
+`CASPER_FACILITATOR_URL` is set. A facilitator that cannot be reached or answers
+with an HTTP error makes the result `retryable`, like an RPC outage elsewhere.
 
 Verify never marks a nonce as used, so a verify followed by a settle works.
 

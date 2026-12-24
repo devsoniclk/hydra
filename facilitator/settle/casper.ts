@@ -293,6 +293,10 @@ export class CasperFacilitator {
   /**
    * Verify a payment with the facilitator, which checks the signature, the
    * validity window and the payment against the requirements
+   *
+   * A facilitator that times out, cannot be reached or answers with an HTTP
+   * error has not judged the payment, so that is `retryable`. A 2xx answer
+   * that is not `isValid: true` is a rejection.
    */
   async verify(payload: PaymentPayload, requirements: PaymentRequirements): Promise<VerifyResult> {
     const problem = checkCasperPayment(payload, requirements, this.assetContractHash);
@@ -303,10 +307,17 @@ export class CasperFacilitator {
       reply = await this.post("/verify", toFacilitatorRequest(payload, requirements));
     } catch (error) {
       const message = error instanceof Error ? error.message : "request_failed";
-      return { valid: false, reason: `casper_verification_error: ${message}` };
+      return { valid: false, reason: `casper_verification_error: ${message}`, retryable: true };
     }
 
-    if (!isSuccess(reply.status) || reply.body.isValid !== true) {
+    // Named an error, not a failure, and without the facilitator's own text:
+    // FailoverClient takes "verification_failed" in a settle error for a
+    // rejected payment and stops there.
+    if (!isSuccess(reply.status)) {
+      return { valid: false, reason: `casper_verification_error: http_${reply.status}`, retryable: true };
+    }
+
+    if (reply.body.isValid !== true) {
       const reason =
         typeof reply.body.invalidReason === "string" ? reply.body.invalidReason : `http_${reply.status}`;
       return { valid: false, reason: `casper_verification_failed: ${reason}` };
