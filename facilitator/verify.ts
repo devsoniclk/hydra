@@ -16,6 +16,12 @@ import { base } from "viem/chains";
 import type { PaymentPayload, PaymentRequirements, VerifyResult } from "./types.js";
 import { ReplayGuard } from "./replay-guard.js";
 import {
+  isCasperNetwork,
+  resolveCasperFacilitator,
+  type CasperFacilitator,
+  type CasperFacilitatorOptions,
+} from "./settle/casper.js";
+import {
   SolanaPaymentError,
   SolanaRpc,
   USDC_SOLANA_MINT,
@@ -82,6 +88,11 @@ export interface VerifyModuleOptions {
   solanaRpc?: SolanaRpcLike;
   /** USDC mint accepted on Solana; defaults to mainnet USDC */
   solanaMint?: string;
+  /**
+   * Casper facilitator options. Casper payments are refused unless a
+   * facilitator URL is given here or in CASPER_FACILITATOR_URL.
+   */
+  casper?: CasperFacilitatorOptions;
 }
 
 /**
@@ -133,6 +144,7 @@ export class VerifyModule {
   private replayGuard: ReplayGuard;
   private solanaRpc: SolanaRpcLike;
   private solanaMint: string;
+  private casper: CasperFacilitator | null;
 
   constructor(options: VerifyModuleOptions = {}) {
     this.client =
@@ -150,6 +162,7 @@ export class VerifyModule {
         options.solanaRpcUrl ?? process.env.SOLANA_RPC_URL ?? "https://api.mainnet-beta.solana.com",
       );
     this.solanaMint = options.solanaMint ?? USDC_SOLANA_MINT;
+    this.casper = resolveCasperFacilitator(options.casper);
   }
 
   /**
@@ -186,8 +199,12 @@ export class VerifyModule {
       }
 
       // 3. Check network
-      if (payload.network !== "base" && payload.network !== "solana") {
+      const casper = isCasperNetwork(payload.network);
+      if (payload.network !== "base" && payload.network !== "solana" && !casper) {
         return { valid: false, reason: "unsupported_network" };
+      }
+      if (casper && !this.casper) {
+        return { valid: false, reason: "casper_not_configured" };
       }
 
       // 4. Validate authorization fields
@@ -243,6 +260,8 @@ export class VerifyModule {
         return await this.verifyEvmPayment(payload);
       } else if (payload.network === "solana") {
         return await this.verifySolanaPayment(payload);
+      } else if (casper) {
+        return await this.verifyCasperPayment(payload, requirements);
       }
 
       return { valid: false, reason: "unsupported_network" };
@@ -394,5 +413,28 @@ export class VerifyModule {
       // is the RPC failing, not the payment.
       return { valid: false, reason: `solana_verification_error: ${message}`, retryable: true };
     }
+  }
+
+  /**
+   * Verify a Casper payment
+   *
+   * Hydra checks the payload's shape (hex, the signature's algorithm tag,
+   * addresses, whole motes) and asks the Casper facilitator, which verifies
+   * the EIP-712 signature against the requirements. The requirements are
+   * mandatory: without them the facilitator would only be checking the payer's
+   * own numbers.
+   */
+  private async verifyCasperPayment(
+    payload: PaymentPayload,
+    requirements: PaymentRequirements | undefined,
+  ): Promise<VerifyResult> {
+    if (!requirements) {
+      return { valid: false, reason: "missing_payment_requirements" };
+    }
+    if (!this.casper) {
+      return { valid: false, reason: "casper_not_configured" };
+    }
+    // The nonce is marked at settle time, as for every other network.
+    return this.casper.verify(payload, requirements);
   }
 }

@@ -160,7 +160,7 @@ export class BatchSettler {
     }
 
     try {
-      const result = await this.settleModule.settle(item.payload);
+      const result = await this.settleModule.settle(item.payload, item.requirements);
 
       if (result.outcome !== "not_broadcast") {
         recordAuthorizationUsed(this.replayGuard, item.payload);

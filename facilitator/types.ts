@@ -9,6 +9,8 @@ export interface PaymentPayload {
   network: string;
   payload: {
     signature: string;
+    /** Casper only: the payer's public key, hex with its algorithm tag (01/02) */
+    publicKey?: string;
     authorization: {
       from: string;
       to: string;
@@ -32,8 +34,18 @@ export interface PaymentRequirements {
   maxAmountRequired: string;
   /** Address the payment must go to */
   payTo: string;
-  /** Token contract; when given it must be the one this facilitator settles */
+  /**
+   * Token contract; when given it must be the one this facilitator settles.
+   * Casper requires it: the wCSPR CEP-18 contract package hash.
+   */
   asset?: string;
+  /** Seconds the resource server allows for the payment; forwarded to Casper */
+  maxTimeoutSeconds?: number;
+  /**
+   * Scheme-specific data. Casper needs the token's EIP-712 domain here,
+   * `{ name, version }`, and Hydra forwards it to the Casper facilitator.
+   */
+  extra?: Record<string, unknown>;
 }
 
 /** Result of payment verification */

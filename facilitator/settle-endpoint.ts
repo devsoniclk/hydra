@@ -17,6 +17,7 @@ import type {
 import type { ReceiptGenerator } from "./receipts.js";
 import { recordAuthorizationUsed, type NonceRecorder } from "./replay-guard.js";
 import { checkRequirements } from "./verify.js";
+import { toCaip2Network } from "./settle/casper.js";
 
 /** The part of VerifyModule this endpoint needs */
 export interface VerifyLike {
@@ -37,7 +38,7 @@ export interface VerifyLike {
 
 /** The part of SettleModule this endpoint needs */
 export interface SettleLike {
-  settle(payload: PaymentPayload): Promise<SettleResult>;
+  settle(payload: PaymentPayload, requirements?: PaymentRequirements): Promise<SettleResult>;
   checkSettlement?(
     network: string,
     txHash: string,
@@ -182,7 +183,7 @@ export class SettleEndpoint {
         };
       }
 
-      const result = await this.settleModule.settle(paymentPayload);
+      const result = await this.settleModule.settle(paymentPayload, requirements);
 
       // The nonce is spent once the transfer may have left this facilitator. A
       // failure that proves nothing was sent leaves it free, which is what
@@ -368,7 +369,8 @@ function authorizationKey(payload: PaymentPayload): string | undefined {
   // broadcast". Verification rejects it with a 402 instead.
   if (typeof auth?.nonce !== "string" || typeof auth.from !== "string") return undefined;
   if (!auth.nonce || !auth.from) return undefined;
-  return `${payload.network}:${auth.from.toLowerCase()}:${auth.nonce.toLowerCase()}`;
+  // A Casper alias and its CAIP-2 id are one chain, as in replayKey
+  return `${toCaip2Network(payload.network)}:${auth.from.toLowerCase()}:${auth.nonce.toLowerCase()}`;
 }
 
 /**
