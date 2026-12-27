@@ -34,7 +34,7 @@
   "dependencies": {
     "@hono/node-server": "^2.1.13",
     "hono": "^4.13.27",
-    "viem": "^2.58.14"
+    "viem": "^2.58.15"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
