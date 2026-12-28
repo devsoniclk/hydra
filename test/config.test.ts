@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { describeUrl, parsePort, parseReceiptTimeout } from "../facilitator/server.js";
+import { DEFAULT_MAX_BODY_BYTES, describeUrl, parseMaxBodyBytes, parsePort, parseReceiptTimeout } from "../facilitator/server.js";
 
 describe("describeUrl", () => {
   it("hides an API key in the path", () => {
@@ -61,5 +61,20 @@ describe("parsePort", () => {
     expect(() => parsePort("0")).toThrow("PORT");
     expect(() => parsePort("70000")).toThrow("PORT");
     expect(() => parsePort("-1")).toThrow("PORT");
+  });
+});
+
+describe("parseMaxBodyBytes", () => {
+  it("defaults to the shared body limit when unset or empty", () => {
+    expect(parseMaxBodyBytes(undefined)).toBe(DEFAULT_MAX_BODY_BYTES);
+    expect(parseMaxBodyBytes("")).toBe(DEFAULT_MAX_BODY_BYTES);
+  });
+
+  it("accepts an explicit byte limit", () => {
+    expect(parseMaxBodyBytes("8192")).toBe(8192);
+  });
+
+  it.each(["0", "-1", "1.5", "1kb", " "])("rejects an invalid limit (%s)", (raw) => {
+    expect(() => parseMaxBodyBytes(raw)).toThrow("MAX_BODY_BYTES");
   });
 });
