@@ -1,10 +1,13 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { ReplayGuard } from "../facilitator/replay-guard.js";
 
 describe("ReplayGuard timestamps", () => {
   let guard: ReplayGuard;
 
-  afterEach(() => guard?.destroy());
+  afterEach(() => {
+    guard?.destroy();
+    vi.useRealTimers();
+  });
 
   it("treats an expiry that is not a number as expired", () => {
     guard = new ReplayGuard();
@@ -38,5 +41,30 @@ describe("ReplayGuard timestamps", () => {
     expect(ReplayGuard.parseTimestampMs(" 1700000000")).toBeNull();
     expect(ReplayGuard.parseTimestampMs(1.5)).toBeNull();
     expect(ReplayGuard.parseTimestampMs(-1)).toBeNull();
+  });
+});
+
+
+describe("ReplayGuard cleanup", () => {
+  it("prunes only expired entries and preserves entries at the expiry boundary", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const guard = new ReplayGuard({ defaultTtlSeconds: 120 });
+    try {
+      const now = Date.now();
+      guard.markNonceUsed("expired", now - 1);
+      guard.markNonceUsed("boundary", now);
+      guard.markNonceUsed("active");
+      expect(guard.cleanup()).toBe(1);
+      expect(guard.size).toBe(2);
+      expect(guard.isNonceUsed("boundary")).toBe(true);
+      vi.setSystemTime(now + 1);
+      expect(guard.cleanup()).toBe(1);
+      expect(guard.size).toBe(1);
+      expect(guard.isNonceUsed("active")).toBe(true);
+    } finally {
+      guard.destroy();
+      vi.useRealTimers();
+    }
   });
 });
