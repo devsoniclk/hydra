@@ -133,7 +133,8 @@ export class ReplayGuard {
     }
 
     // x402 uses seconds; convert to ms if needed
-    return timestamp > 1e12 ? timestamp : timestamp * 1000;
+    const milliseconds = timestamp > 1e12 ? timestamp : timestamp * 1000;
+    return Number.isSafeInteger(milliseconds) ? milliseconds : null;
   }
 
   /**

@@ -68,3 +68,19 @@ describe("ReplayGuard cleanup", () => {
     }
   });
 });
+
+describe("ReplayGuard timestamp range", () => {
+  it("rejects timestamps that cannot be represented as safe milliseconds", () => {
+    const guard = new ReplayGuard();
+    try {
+      for (const value of ["9".repeat(310), "9007199254740993", Number.MAX_SAFE_INTEGER + 1]) {
+        expect(ReplayGuard.parseTimestampMs(value)).toBeNull();
+        expect(guard.isExpired(value)).toBe(true);
+      }
+      expect(ReplayGuard.parseTimestampMs("1700000000")).toBe(1_700_000_000_000);
+      expect(ReplayGuard.parseTimestampMs("1700000000000")).toBe(1_700_000_000_000);
+    } finally {
+      guard.destroy();
+    }
+  });
+});
