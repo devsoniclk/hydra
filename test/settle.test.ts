@@ -42,6 +42,20 @@ describe("ReceiptGenerator", () => {
     expect(proof).toBeNull();
   });
 
+  it("should not generate a receipt from a failed result carrying a proof", () => {
+    const result: SettleResult = { ...mockSettleResult, success: false };
+
+    expect(generator.generateAcceptanceProof(result)).toBeNull();
+    expect(generator.generateHeader(result)).toBeNull();
+  });
+
+  it("should not generate a receipt from a successful result missing its proof", () => {
+    const result: SettleResult = { success: true, txHash: mockProof.transaction };
+
+    expect(generator.generateAcceptanceProof(result)).toBeNull();
+    expect(generator.generateHeader(result)).toBeNull();
+  });
+
   it("should encode and decode header correctly", () => {
     const response: XPaymentResponse = {
       x402Version: 1,
