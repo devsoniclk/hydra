@@ -705,6 +705,28 @@ describe("FailoverClient settlement safety", () => {
     }
   });
 
+  it("does not mistake a rate limit for a verification verdict", async () => {
+    const limited = await stub((_request, respond) =>
+      respond(429, { valid: false, reason: "rate_limited" }),
+    );
+    const working = await stub((_request, respond) => respond(200, { valid: true }));
+
+    client = new FailoverClient({
+      facilitators: [limited.url, working.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+    });
+
+    const failovers: Array<{ from: string; to: string }> = [];
+    client.on("failover", ({ from, to }) => failovers.push({ from, to }));
+
+    expect(await client.verify(mockPayment)).toEqual({ valid: true });
+    expect(limited.requests.map(({ path }) => path)).toEqual(["/verify"]);
+    expect(working.requests.map(({ path }) => path)).toEqual(["/verify"]);
+    expect(failovers).toEqual([{ from: limited.url, to: working.url }]);
+  });
+
   it("still returns a rejected payment from verify without failing over", async () => {
     const rejecting = await stub((_request, respond) =>
       respond(402, { valid: false, reason: "insufficient_amount" }),

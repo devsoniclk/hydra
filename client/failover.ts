@@ -388,9 +388,9 @@ export class FailoverClient extends EventEmitter {
         signal: controller.signal,
       });
 
-      // A server error, or a facilitator that could not reach the chain,
-      // says nothing about the payment, so the next facilitator is asked.
-      if (response.status >= 500) {
+      // Server errors and rate limits say nothing about the payment,
+      // even if the gateway returns a boolean "valid" field.
+      if (response.status >= 500 || response.status === 429) {
         throw new Error(`verify_unavailable: HTTP ${response.status} from ${facilitatorUrl}`);
       }
 
