@@ -404,7 +404,9 @@ export class FailoverClient extends EventEmitter {
       // Only an answer with a verdict is one. Any other body, such as a 404
       // or a rate limiter's 429, used to be returned as the result, so the
       // payment read as invalid and no other facilitator was asked.
-      if (typeof (data as { valid?: unknown } | null)?.valid === "boolean") {
+      const valid = (data as { valid?: unknown } | null)?.valid;
+      // An HTTP error cannot establish a positive verification verdict.
+      if (valid === false || (valid === true && response.ok)) {
         return data as VerifyResult;
       }
 

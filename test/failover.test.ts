@@ -727,6 +727,24 @@ describe("FailoverClient settlement safety", () => {
     expect(failovers).toEqual([{ from: limited.url, to: working.url }]);
   });
 
+  it("never accepts a positive verdict carried by an HTTP error", async () => {
+    const broken = await stub((_request, respond) => respond(404, { valid: true }));
+    const rejecting = await stub((_request, respond) =>
+      respond(402, { valid: false, reason: "insufficient_amount" }),
+    );
+
+    client = new FailoverClient({
+      facilitators: [broken.url, rejecting.url],
+      healthcheckMs: 60_000,
+      maxRetries: 2,
+      timeout: 1000,
+    });
+
+    expect(await client.verify(mockPayment)).toEqual({ valid: false, reason: "insufficient_amount" });
+    expect(broken.requests.map(({ path }) => path)).toEqual(["/verify"]);
+    expect(rejecting.requests.map(({ path }) => path)).toEqual(["/verify"]);
+  });
+
   it("still returns a rejected payment from verify without failing over", async () => {
     const rejecting = await stub((_request, respond) =>
       respond(402, { valid: false, reason: "insufficient_amount" }),
