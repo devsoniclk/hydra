@@ -76,10 +76,11 @@ export function parseReceiptTimeout(raw: string | undefined): number {
 /** Read MAX_BODY_BYTES, refusing anything that is not a positive whole number */
 export function parseMaxBodyBytes(raw: string | undefined): number {
   if (raw === undefined || raw === "") return DEFAULT_MAX_BODY_BYTES;
-  if (!/^\d+$/.test(raw) || Number(raw) <= 0) {
-    throw new Error(`MAX_BODY_BYTES must be a positive number of bytes, got "${raw}"`);
+  const limit = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(limit) || limit <= 0) {
+    throw new Error(`MAX_BODY_BYTES must be a positive safe integer number of bytes, got "${raw}"`);
   }
-  return Number(raw);
+  return limit;
 }
 
 /** A batch of a few hundred payments fits comfortably; anything bigger is refused */

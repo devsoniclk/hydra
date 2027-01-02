@@ -78,3 +78,14 @@ describe("parseMaxBodyBytes", () => {
     expect(() => parseMaxBodyBytes(raw)).toThrow("MAX_BODY_BYTES");
   });
 });
+
+
+describe("MAX_BODY_BYTES numeric limits", () => {
+  it("preserves the largest exactly representable positive integer", () => {
+    expect(parseMaxBodyBytes(String(Number.MAX_SAFE_INTEGER))).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  it.each(["9007199254740993", "9".repeat(400)])("rejects unrepresentable byte counts", (raw) => {
+    expect(() => parseMaxBodyBytes(raw)).toThrow("MAX_BODY_BYTES");
+  });
+});
